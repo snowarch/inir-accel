@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+mod jay_config;
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let argv0 = args
@@ -116,6 +118,7 @@ fn main() {
         "ini-set" => inifile::run_cli(rest),
         "mpv-wait" => mpvwait::run_cli(rest),
         "niri-config" => niriconfig::run_cli(rest),
+        "jay-config" => jay_config::run(rest),
         "usb-snapshot" => {
             println!("{}", devices::usb_snapshot());
             0
@@ -270,6 +273,7 @@ Usage:
   inir-accel ini-set <file> <section> <key> <value> [--replace-invalid]
   inir-accel mpv-wait <socket> <reject-file> [seconds]
   inir-accel niri-config <command> [args]
+  inir-accel jay-config <read|set> <file> [key value-json]
   inir-accel innertube <ping|search|home|radio|artist|album|playlist|library|rate|lyrics|song|auth-status|connect|...> [args]
   inir-accel game-performance-monitor --pid <pid> [--watch] [--interval-ms N] [--log-dir <dir>]... [--log-file <csv>]
   inir-accel ipc-probe

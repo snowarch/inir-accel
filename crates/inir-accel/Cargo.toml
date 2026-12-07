@@ -13,3 +13,5 @@ inir-core = { path = "../inir-core" }
 serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
+toml_edit = "0.22.27"
+toml.workspace = true
