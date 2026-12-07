@@ -193,6 +193,8 @@ fn is_video(path: &Path) -> bool {
 struct SourceStamp {
     mtime: i64,
     nanos: i64,
+    ctime: i64,
+    cnanos: i64,
     size: u64,
     inode: u64,
     device: u64,
@@ -203,10 +205,30 @@ fn source_stamp(path: &Path) -> io::Result<SourceStamp> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     Ok(SourceStamp {
-        mtime: m.mtime(), nanos: m.mtime_nsec(), size: m.len(),
+        mtime: m.mtime(), nanos: m.mtime_nsec(), ctime: m.ctime(), cnanos: m.ctime_nsec(), size: m.len(),
         inode: m.ino(), device: m.dev(),
     })
 }
+impl SourceStamp {
+    fn identity(&self) -> String {
+        format!("{}:{}:{}:{}:{}:{:09}:{:09}", self.device, self.inode, self.size,
+            self.mtime, self.ctime, self.nanos, self.cnanos)
+    }
+}
+
+// scripts/lib/media-cache.sh uses the same numeric stat identity. Do not
+// decode a full-size video frame to determine whether its JPEG is current.
+fn still_current(path: &Path, stamp: &SourceStamp) -> bool {
+    use std::io::Read;
+    let Ok(m) = fs::symlink_metadata(path) else { return false };
+    if !m.is_file() || m.len() == 0 { return false; }
+    let Ok(file) = fs::File::open(format!("{}.inir-cache", path.display())) else { return false };
+    let mut record = String::new();
+    if file.take(1024).read_to_string(&mut record).is_err() { return false; }
+    let output = format!("{}:{}:{}:{}:{:09}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    record.trim_end() == format!("still-v1\n{}\n{}", stamp.identity(), output)
+}
+
 fn source_uri(path: &Path) -> String {
     format!("file://{}", path.to_string_lossy().split('/').map(quote_segment).collect::<Vec<_>>().join("/"))
 }
@@ -224,13 +246,15 @@ fn thumbnail_current(path: &Path, uri: &str, stamp: &SourceStamp) -> bool {
         && text("Thumb::MTime").and_then(|v| v.parse::<i64>().ok()) == Some(stamp.mtime)
         && text("Thumb::Size").is_none_or(|v| v.parse::<u64>().ok() == Some(stamp.size))
         && text("X-Inir::MTimeNsec").is_none_or(|v| v.parse::<i64>().ok() == Some(stamp.nanos))
+        && text("X-Inir::SourceIdentity").is_none_or(|v| v == stamp.identity())
 }
-fn thumbnail_tags(uri: &str, stamp: &SourceStamp) -> [(&'static str, String); 5] {
+fn thumbnail_tags(uri: &str, stamp: &SourceStamp) -> [(&'static str, String); 6] {
     [
         ("Thumb::URI", uri.to_owned()),
         ("Thumb::MTime", stamp.mtime.to_string()),
         ("Thumb::Size", stamp.size.to_string()),
         ("X-Inir::MTimeNsec", stamp.nanos.to_string()),
+        ("X-Inir::SourceIdentity", stamp.identity()),
         ("Software", "inir-accel".into()),
     ]
 }
@@ -305,18 +329,24 @@ fn generate_thumbnail(fpath: &Path, thumb_path: &Path, px_size: u32, force: bool
 pub fn check_cli(args: &[String]) -> i32 {
     if !args.len().is_multiple_of(2) { return 2; }
     let mut found = serde_json::Map::new();
+    let mut sources = serde_json::Map::new();
     for pair in args.chunks_exact(2) {
         let source = Path::new(&pair[0]);
         let output = Path::new(&pair[1]);
-        let current = pair[0].is_empty() || source_stamp(source).is_ok_and(|stamp|
-            thumbnail_current(output, &source_uri(source), &stamp));
+        let stamp = source_stamp(source).ok();
+        if !pair[0].is_empty() {
+            sources.insert(pair[0].clone(), stamp.as_ref().map(|stamp| serde_json::json!(stamp.identity())).unwrap_or(serde_json::Value::Null));
+        }
+        let current = pair[0].is_empty() || stamp.as_ref().is_some_and(|stamp|
+            if output.extension().is_some_and(|ext| ext == "jpg") { still_current(output, stamp) }
+            else { thumbnail_current(output, &source_uri(source), stamp) });
         let value = if current {
             fs::metadata(output).ok().filter(|m| m.is_file() && m.len() > 0).map(|m|
                 serde_json::json!(format!("{}:{}:{}:{}", m.ino(), m.mtime(), m.mtime_nsec(), m.len())))
         } else { None };
         found.insert(pair[1].clone(), value.unwrap_or(serde_json::Value::Bool(false)));
     }
-    println!("{}", serde_json::json!({"found": found}));
+    println!("{}", serde_json::json!({"found": found, "sources": sources, "mediaCache": 1}));
     0
 }
 
