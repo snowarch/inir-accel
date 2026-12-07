@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use toml_edit::{DocumentMut, InlineTable, Item, TableLike, Value};
+use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 fn scalar(json: Json) -> Result<Value, String> {
     match json {
@@ -47,6 +47,44 @@ fn edit(text: &str, key: &str, json: Json) -> Result<String, String> {
     Ok(result)
 }
 
+fn edit_output(text: &str, connector: &str, serial: &str, policy: &str, mode: &str) -> Result<String, String> {
+    if connector.is_empty() || !matches!(policy, "tearing" | "vrr") || !matches!(mode, "never" | "always" | "variant1" | "variant2" | "variant3") {
+        return Err("Invalid Jay output policy".into());
+    }
+    let (field, identity) = if serial.is_empty() { ("connector", connector) } else { ("serial-number", serial) };
+    let matches = |rule: &dyn TableLike| rule.get("match").and_then(Item::as_table_like).is_some_and(|m| m.len() == 1 && m.get(field).and_then(Item::as_str) == Some(identity));
+    let mut matcher = InlineTable::new();
+    matcher.insert(field, identity.into());
+    let mut doc = text.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+    if !doc.as_table().contains_key("outputs") {
+        doc["outputs"] = Item::ArrayOfTables(ArrayOfTables::new());
+    }
+    let outputs = &mut doc["outputs"];
+    if let Some(tables) = outputs.as_array_of_tables_mut() {
+        if !tables.iter().last().is_some_and(|rule| matches(rule)) {
+            let mut rule = Table::new();
+            rule.insert("match", Item::Value(Value::InlineTable(matcher)));
+            tables.push(rule);
+        }
+        let index = tables.len() - 1;
+        put(tables.get_mut(index).unwrap(), &[policy, "mode"], mode.into())?;
+    } else if let Some(array) = outputs.as_array_mut() {
+        if !array.iter().last().and_then(Value::as_inline_table).is_some_and(|rule| matches(rule)) {
+            let mut rule = InlineTable::new();
+            rule.insert("match", Value::InlineTable(matcher));
+            array.push(Value::InlineTable(rule));
+        }
+        let index = array.len() - 1;
+        let rule = array.get_mut(index).and_then(Value::as_inline_table_mut).ok_or("Invalid output rule")?;
+        put(rule, &[policy, "mode"], mode.into())?;
+    } else {
+        return Err("Jay outputs must be an array of rules".into());
+    }
+    let next = doc.to_string();
+    next.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
 fn write(path: &Path, original: &str, next: &str) -> Result<(), String> {
     if original == next { return Ok(()); }
     let mode = fs::metadata(path).map_err(|e| e.to_string())?.permissions().mode() & 0o777;
@@ -76,7 +114,12 @@ fn execute(args: &[String]) -> Result<(), String> {
             write(&path, &original, &next)?;
             next
         }
-        _ => return Err("Expected read or set <key> <value-json>".into()),
+        ("set-output", [connector, serial, policy, mode]) => {
+            let next = edit_output(&original, connector, serial, policy, mode)?;
+            write(&path, &original, &next)?;
+            next
+        }
+        _ => return Err("Expected read, set <key> <value-json> or set-output <connector> <serial> <policy> <mode>".into()),
     };
     let table = next.parse::<toml::Table>().map_err(|e| e.to_string())?;
     println!("{}", serde_json::to_string(&table).map_err(|e| e.to_string())?);
@@ -111,5 +154,22 @@ mod tests {
         assert_eq!(table["theme"]["container-borders"].as_str(), Some("full"));
         assert!(edit("theme = false\n", "theme.border-width", 2.into()).is_err());
         assert!(edit("[theme\n", "theme.border-width", 2.into()).is_err());
+    }
+
+    #[test]
+    fn output_policies_preserve_other_rules() {
+        for original in ["show-bar = false\n", "outputs = [{ match.connector = 'DP-1', scale = 1.25 }]\n", "[[outputs]]\nmatch.manufacturer = 'GSM'\ntearing.mode = 'always' # broad\n"] {
+            let next = edit_output(original, "HDMI-A-2", "monitor-123", "tearing", "never").unwrap();
+            let next = edit_output(&next, "HDMI-A-2", "monitor-123", "vrr", "always").unwrap();
+            let next = edit_output(&next, "HDMI-A-2", "monitor-123", "tearing", "variant3").unwrap();
+            let table = next.parse::<toml::Table>().unwrap();
+            let rules = table["outputs"].as_array().unwrap();
+            assert_eq!(rules.len(), if original.contains("outputs") { 2 } else { 1 });
+            let rule = rules.last().unwrap();
+            assert_eq!(rule["match"]["serial-number"].as_str(), Some("monitor-123"));
+            assert_eq!(rule["tearing"]["mode"].as_str(), Some("variant3"));
+            assert_eq!(rule["vrr"]["mode"].as_str(), Some("always"));
+        }
+        assert!(edit_output("", "HDMI-A-2", "", "tearing", "invalid").is_err());
     }
 }
