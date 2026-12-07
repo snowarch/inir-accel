@@ -244,15 +244,15 @@ struct SinkInput {
     serial: String,
 }
 
-fn run_cmd(cmd: &[&str]) -> String {
+fn run_cmd(cmd: &[&str]) -> Option<String> {
     Command::new(cmd[0])
         .args(&cmd[1..])
+        .env("LC_ALL", "C")
         .stderr(Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
 }
 
 fn parse_clients(text: &str) -> HashMap<String, PulseClient> {
@@ -308,44 +308,42 @@ fn parse_sink_inputs(text: &str, clients: &HashMap<String, PulseClient>) -> Vec<
             return;
         }
         let node_name = blk.get("node.name").cloned().unwrap_or_default();
-        if !node_name.is_empty() {
-            let cid = blk
-                .get("client.id")
-                .or_else(|| blk.get("Client"))
-                .cloned()
-                .unwrap_or_default();
-            let client = clients.get(&cid);
-            let app_name = blk
-                .get("application.name")
-                .cloned()
-                .or_else(|| client.map(|c| c.app_name.clone()))
-                .unwrap_or_default()
-                .to_lowercase();
-            let binary = blk
-                .get("application.process.binary")
-                .cloned()
-                .or_else(|| client.map(|c| c.binary.clone()))
-                .unwrap_or_default()
-                .to_lowercase();
-            let corked_raw = blk
-                .get("Corked")
-                .or_else(|| blk.get("pulse.corked"))
-                .map(|s| s.to_lowercase())
-                .unwrap_or_else(|| "false".to_string());
-            let corked = matches!(corked_raw.as_str(), "yes" | "true" | "1");
-            out.push(SinkInput {
-                index: sidx.parse::<i32>().unwrap_or(0),
-                node_name,
-                media_role: blk.get("media.role").cloned().unwrap_or_default().to_lowercase(),
-                media_name: blk.get("media.name").cloned().unwrap_or_default().to_lowercase(),
-                app_name,
-                app_id: blk.get("application.id").cloned().unwrap_or_default().to_lowercase(),
-                binary,
-                corked,
-                sink_id: blk.get("Sink").cloned().unwrap_or_default(),
-                serial: blk.get("object.serial").cloned().unwrap_or_default(),
-            });
-        }
+        let cid = blk
+            .get("client.id")
+            .or_else(|| blk.get("Client"))
+            .cloned()
+            .unwrap_or_default();
+        let client = clients.get(&cid);
+        let app_name = blk
+            .get("application.name")
+            .cloned()
+            .or_else(|| client.map(|c| c.app_name.clone()))
+            .unwrap_or_default()
+            .to_lowercase();
+        let binary = blk
+            .get("application.process.binary")
+            .cloned()
+            .or_else(|| client.map(|c| c.binary.clone()))
+            .unwrap_or_default()
+            .to_lowercase();
+        let corked_raw = blk
+            .get("Corked")
+            .or_else(|| blk.get("pulse.corked"))
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| "false".to_string());
+        let corked = matches!(corked_raw.as_str(), "yes" | "true" | "1");
+        out.push(SinkInput {
+            index: sidx.parse::<i32>().unwrap_or(0),
+            node_name,
+            media_role: blk.get("media.role").cloned().unwrap_or_default().to_lowercase(),
+            media_name: blk.get("media.name").cloned().unwrap_or_default().to_lowercase(),
+            app_name,
+            app_id: blk.get("application.id").cloned().unwrap_or_default().to_lowercase(),
+            binary,
+            corked,
+            sink_id: blk.get("Sink").cloned().unwrap_or_default(),
+            serial: blk.get("object.serial").cloned().unwrap_or_default(),
+        });
         sidx.clear();
         blk.clear();
     };
@@ -647,18 +645,28 @@ fn pick_capture_source(
     on_pipewire: bool,
 ) -> Option<String> {
     for (score, stream) in ranked {
-        if *score <= 0 || stream.node_name.is_empty() {
+        if *score <= 0 || stream.sink_id.is_empty()
+            || (!blocked_apps.is_empty() && stream.node_name.is_empty()
+                && stream.app_name.is_empty() && stream.app_id.is_empty()
+                && stream.binary.is_empty()) {
             continue;
         }
         let shares_with_blocked = streams.iter().any(|other| {
             other.index != stream.index
-                && other.sink_id == stream.sink_id
+                && (other.sink_id == stream.sink_id || other.sink_id.is_empty())
                 && !other.corked
-                && matches_blocked(other, blocked_apps)
+                && (matches_blocked(other, blocked_apps)
+                    || (!blocked_apps.is_empty() && other.node_name.is_empty()
+                        && other.app_name.is_empty() && other.app_id.is_empty()
+                        && other.binary.is_empty()))
         });
-        if shares_with_blocked && on_pipewire {
-            let serial = if stream.serial.is_empty() { stream.index.to_string() } else { stream.serial.clone() };
-            return Some(serial);
+        if shares_with_blocked {
+            if on_pipewire && !stream.serial.is_empty() {
+                return Some(stream.serial.clone());
+            }
+            // PulseAudio cannot isolate individual sink inputs. A missing
+            // PipeWire serial also cannot safely identify an individual stream.
+            continue;
         }
         if let Some(mon) = sink_monitors.get(&stream.sink_id) {
             if !mon.is_empty() {
@@ -672,6 +680,7 @@ fn pick_capture_source(
 pub fn run_resolve_audio_source_cli(args: &[String]) -> i32 {
     let mut desktop_entry = String::new();
     let mut blocked_json = "[]".to_string();
+    let mut verified_source = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -687,33 +696,33 @@ pub fn run_resolve_audio_source_cli(args: &[String]) -> i32 {
                     blocked_json = v.clone();
                 }
             }
+            "--verified-source" => verified_source = true,
             _ => {}
         }
         i += 1;
     }
 
-    let blocked_apps: Vec<String> = serde_json::from_str::<Vec<Value>>(&blocked_json)
-        .ok()
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let server_info = run_cmd(&["pactl", "info"]);
-    if server_info.is_empty() {
-        if !blocked_apps.is_empty() {
-            return 3;
+    let Ok(blocked_apps) = serde_json::from_str::<Vec<String>>(&blocked_json) else {
+        return 3;
+    };
+    let blocked_apps: Vec<String> = blocked_apps.into_iter()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let print_source = |source: &str| {
+        if verified_source {
+            println!("verified:{source}");
+        } else {
+            println!("{source}");
         }
-        println!("auto");
-        return 0;
-    }
-
-    let clients = parse_clients(&run_cmd(&["pactl", "list", "clients"]));
-    let streams = parse_sink_inputs(&run_cmd(&["pactl", "list", "sink-inputs"]), &clients);
-    let sink_monitors = parse_sink_monitors(&run_cmd(&["pactl", "list", "sinks"]));
+    };
+    let Some(server_info) = run_cmd(&["pactl", "info"]) else { return 3 };
+    let Some(client_list) = run_cmd(&["pactl", "list", "clients"]) else { return 3 };
+    let Some(stream_list) = run_cmd(&["pactl", "list", "sink-inputs"]) else { return 3 };
+    let Some(sink_list) = run_cmd(&["pactl", "list", "sinks"]) else { return 3 };
+    let clients = parse_clients(&client_list);
+    let streams = parse_sink_inputs(&stream_list, &clients);
+    let sink_monitors = parse_sink_monitors(&sink_list);
     let hints = hint_binaries(&desktop_entry);
 
     let on_pipewire = server_info.contains("PipeWire");
@@ -724,7 +733,7 @@ pub fn run_resolve_audio_source_cli(args: &[String]) -> i32 {
     ranked.sort_by(|a, b| (b.0, b.1.index).cmp(&(a.0, a.1.index)));
 
     if let Some(source) = pick_capture_source(&ranked, &streams, &sink_monitors, &blocked_apps, on_pipewire) {
-        println!("{source}");
+        print_source(&source);
         return 0;
     }
 
@@ -736,26 +745,22 @@ pub fn run_resolve_audio_source_cli(args: &[String]) -> i32 {
             .collect();
         fallback.sort_by(|a, b| (b.0, b.1.index).cmp(&(a.0, a.1.index)));
         if let Some(source) = pick_capture_source(&fallback, &streams, &sink_monitors, &blocked_apps, on_pipewire) {
-            println!("{source}");
+            print_source(&source);
             return 0;
         }
     }
 
-    if !streams.is_empty() || !blocked_apps.is_empty() {
-        if !blocked_apps.is_empty() {
-            return 3;
-        }
-        println!();
-        return 0;
+    if !blocked_apps.is_empty() {
+        return 3;
     }
-
-    let sink = run_cmd(&["pactl", "get-default-sink"]).trim().to_string();
-    if !sink.is_empty() {
-        println!("{sink}.monitor");
+    let Some(sink) = run_cmd(&["pactl", "get-default-sink"]) else { return 3 };
+    let monitor = format!("{}.monitor", sink.trim());
+    if sink_monitors.values().any(|name| name == &monitor) {
+        print_source(&monitor);
+        0
     } else {
-        println!("auto");
+        return 3;
     }
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1377,8 +1382,23 @@ Sink Input #41\n\tSink: 61\n\tCorked: no\n\tProperties:\n\t\tnode.name = \"Firef
         let blocked = vec!["firefox".to_string()];
         // Firefox plays on Spotify's sink: the monitor would carry it, so Spotify's own stream is captured.
         assert_eq!(pick_capture_source(&rank(&blocked), &streams, &monitors, &blocked, true).as_deref(), Some("40"));
-        // Pulse can't capture a stream: the monitor stays.
-        assert_eq!(pick_capture_source(&rank(&blocked), &streams, &monitors, &blocked, false).as_deref(), Some("out.monitor"));
+        // Pulse cannot isolate inputs: never capture the mixed monitor.
+        assert_eq!(pick_capture_source(&rank(&blocked), &streams, &monitors, &blocked, false), None);
+        let mut no_serial = streams.clone();
+        no_serial[0].serial.clear();
+        let ranked = vec![(500, &no_serial[0])];
+        assert_eq!(pick_capture_source(&ranked, &no_serial, &monitors, &blocked, true), None);
+        let mut separate = streams.clone();
+        separate[0].sink_id = "62".into();
+        let mut separate_monitors = monitors.clone();
+        separate_monitors.insert("62".into(), "isolated.monitor".into());
+        assert_eq!(pick_capture_source(&[(500, &separate[0])], &separate, &separate_monitors, &blocked, false).as_deref(), Some("isolated.monitor"));
+        // PulseAudio does not provide node.name, but its application properties
+        // and sink IDs must still be included in the filter decision.
+        let pulse_listing = listing.lines().filter(|line| !line.contains("node.name") && !line.contains("object.serial")).collect::<Vec<_>>().join("\n");
+        let pulse_streams = parse_sink_inputs(&pulse_listing, &HashMap::new());
+        assert_eq!(pulse_streams.len(), 2);
+        assert_eq!(pick_capture_source(&[(500, &pulse_streams[0])], &pulse_streams, &monitors, &blocked, false), None);
         // Nothing blocked: the sink's monitor, as before.
         assert_eq!(pick_capture_source(&rank(&[]), &streams, &monitors, &[], true).as_deref(), Some("out.monitor"));
     }

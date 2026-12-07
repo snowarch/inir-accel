@@ -248,7 +248,7 @@ Usage:
   inir-accel system24-themegen
   inir-accel claude-code-theme --terminal <file> --palette <file> --mode dark|light --out-dir <dir>
   inir-accel extract-cover-colors <image_path> [count] [output_path]
-  inir-accel resolve-audio-source [--desktop-entry <id>] [--blocked-apps-json '<json>']
+  inir-accel resolve-audio-source [--desktop-entry <id>] [--blocked-apps-json '<json>'] [--verified-source]
   inir-accel clipboard-store [--filter]
   inir-accel keyboard-lock-daemon [--once]
   inir-accel dev-hot-reload <shell_root> <shell_pid>
