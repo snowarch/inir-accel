@@ -47,10 +47,32 @@ fn edit(text: &str, key: &str, json: Json) -> Result<String, String> {
     Ok(result)
 }
 
-fn edit_output(text: &str, connector: &str, serial: &str, policy: &str, mode: &str) -> Result<String, String> {
-    if connector.is_empty() || !matches!(policy, "tearing" | "vrr") || !matches!(mode, "never" | "always" | "variant1" | "variant2" | "variant3") {
-        return Err("Invalid Jay output policy".into());
+fn output_fields<'a>(key: &'a str, value: &str) -> Result<Vec<(Vec<&'a str>, Value)>, String> {
+    let invalid = || "Invalid Jay output setting".to_string();
+    match key {
+        "tearing" | "vrr" if matches!(value, "never" | "always" | "variant1" | "variant2" | "variant3") => Ok(vec![(vec![key, "mode"], value.into())]),
+        "scale" => {
+            let scale = value.parse::<f64>().map_err(|_| invalid())?;
+            if !scale.is_finite() || scale <= 0.0 { return Err(invalid()); }
+            Ok(vec![(vec![key], scale.into())])
+        }
+        "transform" if matches!(value, "none" | "rotate-90" | "rotate-180" | "rotate-270" | "flip" | "flip-rotate-90" | "flip-rotate-180" | "flip-rotate-270") => Ok(vec![(vec![key], value.into())]),
+        "mode" => {
+            let (size, rate) = value.split_once('@').ok_or_else(invalid)?;
+            let (width, height) = size.split_once('x').ok_or_else(invalid)?;
+            let width = width.parse::<u32>().map_err(|_| invalid())?;
+            let height = height.parse::<u32>().map_err(|_| invalid())?;
+            let rate = rate.parse::<f64>().map_err(|_| invalid())?;
+            if width == 0 || height == 0 || !rate.is_finite() || rate <= 0.0 { return Err(invalid()); }
+            Ok(vec![(vec![key, "width"], i64::from(width).into()), (vec![key, "height"], i64::from(height).into()), (vec![key, "refresh-rate"], rate.into())])
+        }
+        _ => Err(invalid()),
     }
+}
+
+fn edit_output(text: &str, connector: &str, serial: &str, policy: &str, mode: &str) -> Result<String, String> {
+    if connector.is_empty() { return Err("Missing Jay output connector".into()); }
+    let fields = output_fields(policy, mode)?;
     let (field, identity) = if serial.is_empty() { ("connector", connector) } else { ("serial-number", serial) };
     let matches = |rule: &dyn TableLike| rule.get("match").and_then(Item::as_table_like).is_some_and(|m| m.len() == 1 && m.get(field).and_then(Item::as_str) == Some(identity));
     let mut matcher = InlineTable::new();
@@ -67,7 +89,8 @@ fn edit_output(text: &str, connector: &str, serial: &str, policy: &str, mode: &s
             tables.push(rule);
         }
         let index = tables.len() - 1;
-        put(tables.get_mut(index).unwrap(), &[policy, "mode"], mode.into())?;
+        let rule = tables.get_mut(index).unwrap();
+        for (path, value) in fields { put(rule, &path, value)?; }
     } else if let Some(array) = outputs.as_array_mut() {
         if !array.iter().last().and_then(Value::as_inline_table).is_some_and(|rule| matches(rule)) {
             let mut rule = InlineTable::new();
@@ -76,7 +99,7 @@ fn edit_output(text: &str, connector: &str, serial: &str, policy: &str, mode: &s
         }
         let index = array.len() - 1;
         let rule = array.get_mut(index).and_then(Value::as_inline_table_mut).ok_or("Invalid output rule")?;
-        put(rule, &[policy, "mode"], mode.into())?;
+        for (path, value) in fields { put(rule, &path, value)?; }
     } else {
         return Err("Jay outputs must be an array of rules".into());
     }
@@ -171,5 +194,25 @@ mod tests {
             assert_eq!(rule["vrr"]["mode"].as_str(), Some("always"));
         }
         assert!(edit_output("", "HDMI-A-2", "", "tearing", "invalid").is_err());
+    }
+
+    #[test]
+    fn geometry_preserves_rules_and_exact_refresh_rate() {
+        for original in ["[[outputs]]\nmatch.connector = 'DP-1'\nscale = 2.0 # other display\n", "outputs = [{ match.connector = 'DP-1', scale = 2.0 }]\n"] {
+            let next = edit_output(original, "HDMI-A-2", "serial", "mode", "1920x1080@74.973").unwrap();
+            let next = edit_output(&next, "HDMI-A-2", "serial", "scale", "1.25").unwrap();
+            let next = edit_output(&next, "HDMI-A-2", "serial", "transform", "flip-rotate-90").unwrap();
+            let table = next.parse::<toml::Table>().unwrap();
+            let rules = table["outputs"].as_array().unwrap();
+            assert_eq!(rules.len(), 2);
+            assert_eq!(rules[0]["scale"].as_float(), Some(2.0));
+            assert_eq!(rules[1]["mode"]["width"].as_integer(), Some(1920));
+            assert_eq!(rules[1]["mode"]["refresh-rate"].as_float(), Some(74.973));
+            assert_eq!(rules[1]["scale"].as_float(), Some(1.25));
+            assert_eq!(rules[1]["transform"].as_str(), Some("flip-rotate-90"));
+        }
+        for (key, value) in [("mode", "0x1080@60"), ("mode", "1920x1080@NaN"), ("scale", "0"), ("scale", "inf"), ("transform", "invalid")] {
+            assert!(edit_output("", "DP-1", "", key, value).is_err());
+        }
     }
 }

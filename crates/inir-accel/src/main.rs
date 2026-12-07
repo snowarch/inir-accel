@@ -274,7 +274,7 @@ Usage:
   inir-accel mpv-wait <socket> <reject-file> [seconds]
   inir-accel niri-config <command> [args]
   inir-accel jay-config <read|set> <file> [key value-json]
-  inir-accel jay-config set-output <file> <connector> <serial> <policy> <mode>
+  inir-accel jay-config set-output <file> <connector> <serial> <key> <value>
   inir-accel innertube <ping|search|home|radio|artist|album|playlist|library|rate|lyrics|song|auth-status|connect|...> [args]
   inir-accel game-performance-monitor --pid <pid> [--watch] [--interval-ms N] [--log-dir <dir>]... [--log-file <csv>]
   inir-accel ipc-probe
