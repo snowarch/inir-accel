@@ -41,6 +41,7 @@ pub mod terminals;
 pub mod thumbgen;
 pub mod voice;
 pub mod vscode;
+pub mod wallpaper_folders;
 pub mod washi;
 pub mod ytrate;
 pub mod zed;
