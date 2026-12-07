@@ -86,6 +86,8 @@ fn main() {
         "__region-probe" => region::probe(rest),
         "region" | "least-busy-region" => cmd_region(rest),
         "thumbgen" | "thumbnails" => cmd_thumbgen(rest),
+        "thumbgen-check" => thumbgen::check_cli(rest),
+        "thumbgen-one" => thumbgen::one_cli(rest),
         "terminals" | "generate-terminal-configs" => cmd_terminals(rest),
         "vscode-themegen" => vscode::run_cli(&args[0], rest),
         "zed-themegen" => zed::run_cli(&args[0], rest),
@@ -241,6 +243,8 @@ Usage:
   inir-accel washi [--request '<json>' | --default] [--out <file>]
   inir-accel material-colors [--path <img> | --color <hex>] [--mode dark|light] [--scheme <name>] ...
   inir-accel region [--luma-grid <cell> | --largest-region | --color-only] [--screen-width W] [--screen-height H] <img>
+  inir-accel thumbgen-check <source> <output>...
+  inir-accel thumbgen-one <source> <size> [--replace]
   inir-accel thumbgen -d <dir> [-s normal|large|x-large|xx-large] [-w <workers>] [-i] [-r] [--machine_progress]
   inir-accel terminals [--scss <file>] [--colors <file>] [--terminal-json <file>] [--terminals ...]
   inir-accel vscode-themegen [--colors <file>] [--terminal-json <file>] [--scss <file>] [--list-forks] [--strip]

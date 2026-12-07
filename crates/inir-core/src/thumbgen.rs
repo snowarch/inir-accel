@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -151,7 +152,7 @@ fn is_supported_media(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "mp4" | "webm" | "mkv" | "avi" | "mov"
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "bmp" | "svg" | "mp4" | "webm" | "mkv" | "avi" | "mov"
     )
 }
 
@@ -186,18 +187,61 @@ fn is_video(path: &Path) -> bool {
     )
 }
 
-/// The PNG with the freedesktop tags a thumbnailer writes (Thumb::URI, Thumb::MTime), as GnomeDesktop did.
-fn save_tagged(thumb: &image::DynamicImage, out: &Path, src: &Path) -> Result<(), Box<dyn std::error::Error>> {
+// Validate the source identity, not the thumbnail's creation time. An older
+// file moved over the original is just as much a change as a newer one.
+#[derive(Debug, PartialEq, Eq)]
+struct SourceStamp {
+    mtime: i64,
+    nanos: i64,
+    size: u64,
+    inode: u64,
+    device: u64,
+}
+fn source_stamp(path: &Path) -> io::Result<SourceStamp> {
+    let m = fs::metadata(path)?;
+    if !m.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(SourceStamp {
+        mtime: m.mtime(), nanos: m.mtime_nsec(), size: m.len(),
+        inode: m.ino(), device: m.dev(),
+    })
+}
+fn source_uri(path: &Path) -> String {
+    format!("file://{}", path.to_string_lossy().split('/').map(quote_segment).collect::<Vec<_>>().join("/"))
+}
+fn thumbnail_current(path: &Path, uri: &str, stamp: &SourceStamp) -> bool {
+    let Ok(file) = fs::File::open(path) else { return false };
+    // Read only the PNG header and its text chunks, never the pixel data.
+    let Ok(reader) = png::Decoder::new(io::BufReader::new(file)).read_info() else { return false };
+    let info = reader.info();
+    let text = |key: &str| -> Option<String> {
+        info.uncompressed_latin1_text.iter().find(|t| t.keyword == key).map(|t| t.text.clone())
+            .or_else(|| info.compressed_latin1_text.iter().find(|t| t.keyword == key).and_then(|t| t.get_text().ok()))
+            .or_else(|| info.utf8_text.iter().find(|t| t.keyword == key).and_then(|t| t.get_text().ok()))
+    };
+    text("Thumb::URI").as_deref() == Some(uri)
+        && text("Thumb::MTime").and_then(|v| v.parse::<i64>().ok()) == Some(stamp.mtime)
+        && text("Thumb::Size").is_none_or(|v| v.parse::<u64>().ok() == Some(stamp.size))
+        && text("X-Inir::MTimeNsec").is_none_or(|v| v.parse::<i64>().ok() == Some(stamp.nanos))
+}
+fn thumbnail_tags(uri: &str, stamp: &SourceStamp) -> [(&'static str, String); 5] {
+    [
+        ("Thumb::URI", uri.to_owned()),
+        ("Thumb::MTime", stamp.mtime.to_string()),
+        ("Thumb::Size", stamp.size.to_string()),
+        ("X-Inir::MTimeNsec", stamp.nanos.to_string()),
+        ("Software", "inir-accel".into()),
+    ]
+}
+fn save_tagged(thumb: &image::DynamicImage, out: &Path, uri: &str, stamp: &SourceStamp) -> Result<(), Box<dyn std::error::Error>> {
     let rgba = thumb.to_rgba8();
-    let src_str = src.to_string_lossy();
-    let url = format!("file://{}", src_str.split('/').map(quote_segment).collect::<Vec<_>>().join("/"));
-    let mtime = fs::metadata(src)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let mut enc = png::Encoder::new(io::BufWriter::new(fs::File::create(out)?), rgba.width(), rgba.height());
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
-    enc.add_text_chunk("Thumb::URI".into(), url)?;
-    enc.add_text_chunk("Thumb::MTime".into(), mtime.to_string())?;
-    enc.add_text_chunk("Software".into(), "inir-accel".into())?;
+    for (key, value) in thumbnail_tags(uri, stamp) {
+        enc.add_text_chunk(key.into(), value)?;
+    }
     enc.write_header()?.write_image_data(rgba.as_raw())?;
     Ok(())
 }
@@ -205,37 +249,90 @@ fn save_tagged(thumb: &image::DynamicImage, out: &Path, src: &Path) -> Result<()
 pub fn make_thumbnail_one(fpath: &Path, size_name: &str) -> bool {
     let fpath_str = fpath.to_string_lossy();
     let thumb_path = get_thumbnail_path(&fpath_str, size_name);
-    if thumb_path.exists() {
+    generate_thumbnail(fpath, &thumb_path, pixel_size_for(size_name), false)
+}
+
+fn generate_thumbnail(fpath: &Path, thumb_path: &Path, px_size: u32, force: bool) -> bool {
+    let Ok(stamp) = source_stamp(fpath) else { return false };
+    let uri = source_uri(fpath);
+    if !force && thumbnail_current(thumb_path, &uri, &stamp) {
         return false;
     }
     if let Some(parent) = thumb_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if fs::create_dir_all(parent).is_err() { return false; }
     }
-    let px_size = pixel_size_for(size_name);
-
+    // Unique sibling, shared cache may be written by another process. Never
+    // expose an incomplete PNG or destroy a previous image on decode failure.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let tmp_path = thumb_path.with_extension(format!("tmp.{}.{}.png", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut made = false;
     if !is_video(fpath) {
         if let Some(img) = open_jpeg_scaled(fpath, px_size).or_else(|| image::open(fpath).ok()) {
             let thumb = img.resize(px_size, px_size, FilterType::Triangle);
-            let tmp_path = thumb_path.with_extension(format!("tmp.{}.png", std::process::id()));
-            if save_tagged(&thumb, &tmp_path, fpath).is_ok() {
-                if fs::rename(&tmp_path, &thumb_path).is_ok() {
-                    return true;
-                }
-                let _ = fs::remove_file(&tmp_path);
-            }
+            made = save_tagged(&thumb, &tmp_path, &uri, &stamp).is_ok();
         }
     }
 
-    // Fallback to ImageMagick for video files or exotic formats
-    let arg_in = format!("{}[0]", fpath_str);
-    let arg_sz = format!("{}x{}", px_size, px_size);
-    if let Ok(st) = Command::new("magick")
-        .args([&arg_in, "-resize", &arg_sz, &thumb_path.to_string_lossy()])
-        .output()
-    {
-        return st.status.success();
+    if !made {
+        // Decode exotic media with the existing fallback, then write metadata
+        // ourselves, avoiding ImageMagick's interpolation of URI percent escapes.
+        let arg_in = format!("{}[0]", fpath.display());
+        let arg_sz = format!("{px_size}x{px_size}");
+        let video_ok = is_video(fpath) && Command::new("ffmpeg")
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(fpath)
+            .args(["-vf", &format!("thumbnail=n=100,scale='min({px_size},iw)':'min({px_size},ih)':force_original_aspect_ratio=decrease"),
+                "-frames:v", "1", "-update", "1"])
+            .arg(&tmp_path).output().is_ok_and(|out| out.status.success());
+        if video_ok || Command::new("magick").args([&arg_in, "-resize", &arg_sz, &tmp_path.to_string_lossy()])
+            .output().is_ok_and(|out| out.status.success()) {
+            if let Ok(image) = image::open(&tmp_path) {
+                made = save_tagged(&image, &tmp_path, &uri, &stamp).is_ok();
+            }
+        }
     }
+    // Source might have been replaced while a decoder was working.
+    if made && source_stamp(fpath).is_ok_and(|now| now == stamp)
+        && fs::rename(&tmp_path, thumb_path).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(&tmp_path);
     false
+}
+
+// One batch for the visible tiles. A revision identifies the actual PNG, so
+// Qt's decoded-pixmap cache cannot return the old pixels at the same path.
+pub fn check_cli(args: &[String]) -> i32 {
+    if !args.len().is_multiple_of(2) { return 2; }
+    let mut found = serde_json::Map::new();
+    for pair in args.chunks_exact(2) {
+        let source = Path::new(&pair[0]);
+        let output = Path::new(&pair[1]);
+        let current = pair[0].is_empty() || source_stamp(source).is_ok_and(|stamp|
+            thumbnail_current(output, &source_uri(source), &stamp));
+        let value = if current {
+            fs::metadata(output).ok().filter(|m| m.is_file() && m.len() > 0).map(|m|
+                serde_json::json!(format!("{}:{}:{}:{}", m.ino(), m.mtime(), m.mtime_nsec(), m.len())))
+        } else { None };
+        found.insert(pair[1].clone(), value.unwrap_or(serde_json::Value::Bool(false)));
+    }
+    println!("{}", serde_json::json!({"found": found}));
+    0
+}
+
+pub fn one_cli(args: &[String]) -> i32 {
+    println!("THUMB_ONE");
+    if !(2..=3).contains(&args.len()) || !["normal","large","x-large","xx-large"].contains(&args[1].as_str()) {
+        return 20;
+    }
+    let source = Path::new(&args[0]);
+    let output = get_thumbnail_path(&args[0], &args[1]);
+    let force = args.get(2).is_some_and(|arg| arg == "--replace");
+    if generate_thumbnail(source, &output, pixel_size_for(&args[1]), force) { return 10; }
+    if !force && source_stamp(source).is_ok_and(|stamp| thumbnail_current(&output, &source_uri(source), &stamp)) {
+        return 0;
+    }
+    20
 }
 
 fn collect_files(dir_path: &Path, recursive: bool) -> Vec<PathBuf> {
@@ -308,6 +405,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
+    if machine_progress { println!("THUMB_PROTOCOL 1"); }
     for dir in dirs {
         if !dir.is_dir() {
             continue;
@@ -328,11 +426,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 
         pool.install(|| {
             files.par_iter().for_each(|fpath| {
-                let _ = make_thumbnail_one(fpath, &size_name);
+                let updated = make_thumbnail_one(fpath, &size_name);
                 if machine_progress {
                     let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
                     if let Ok(mut out) = stdout_lock.lock() {
-                        let _ = writeln!(out, "PROGRESS {}/{} FILE {}", done, total, fpath.display());
+                        let _ = writeln!(out, "PROGRESS {}/{} FILE {}", done, total, fpath.to_string_lossy().replace(['\n', '\r'], " "));
+                        if updated {
+                            let _ = writeln!(out, "THUMB_UPDATED {}", serde_json::json!(fpath.to_string_lossy()));
+                        }
                         let _ = out.flush();
                     }
                 }
@@ -356,6 +457,38 @@ mod tests {
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         let p = get_thumbnail_path("/home/user/Pictures/Wallpapers/my wall (1).png", "large");
         assert!(p.to_string_lossy().ends_with(".png"));
+    }
+
+    #[test]
+    fn cache_validates_metadata_and_preserves_last_complete_png() {
+        let dir = std::env::temp_dir().join(format!("inir-thumb-freshness-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(dir.clone());
+        let src = dir.join("wall 雪#%.png");
+        let out = dir.join("cache.png");
+        let write = |color| image::RgbImage::from_pixel(32, 24, image::Rgb(color)).save(&src).unwrap();
+        write([200, 20, 30]);
+        assert!(generate_thumbnail(&src, &out, 128, false));
+        let uri = source_uri(&src);
+        assert!(thumbnail_current(&out, &uri, &source_stamp(&src).unwrap()));
+        assert!(!thumbnail_current(&out, "file:///wrong.png", &source_stamp(&src).unwrap()));
+        assert!(!generate_thumbnail(&src, &out, 128, false));
+        let old = fs::read(&out).unwrap();
+        let old_stamp = source_stamp(&src).unwrap();
+        write([20, 30, 200]);
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs((old_stamp.mtime - 10) as u64);
+        fs::File::options().write(true).open(&src).unwrap().set_modified(time).unwrap();
+        assert!(!thumbnail_current(&out, &uri, &source_stamp(&src).unwrap()));
+        assert!(generate_thumbnail(&src, &out, 128, false));
+        assert_ne!(fs::read(&out).unwrap(), old);
+        assert_eq!(image::open(&out).unwrap().to_rgb8().get_pixel(0,0).0, [20,30,200]);
+        let complete = fs::read(&out).unwrap();
+        fs::write(&src, b"broken").unwrap();
+        assert!(!generate_thumbnail(&src, &out, 128, false));
+        assert_eq!(fs::read(&out).unwrap(), complete);
+        assert!(fs::read_dir(&dir).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp.")));
     }
 
     #[test]
