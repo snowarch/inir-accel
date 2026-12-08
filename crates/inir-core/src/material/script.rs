@@ -1508,6 +1508,18 @@ fn render_templates(
         }
         managed.push(resolved);
     }
+    // GTK user CSS belongs to the app-theme pipeline, not palette template
+    // rendering. Old installed JSON and TOML manifests may still name these
+    // outputs. Suppress both the legacy HOME path and the current XDG path;
+    // other user templates continue to render.
+    let legacy_config = py::expanduser("~/.config");
+    let xdg_config = std::env::var("XDG_CONFIG_HOME").ok().filter(|p| !p.is_empty())
+        .unwrap_or_else(|| legacy_config.clone());
+    for config in [&legacy_config, &xdg_config] {
+        for gtk in ["gtk-3.0", "gtk-4.0"] {
+            managed.push(py::abspath(&py::join(config, &format!("{gtk}/gtk.css"))));
+        }
+    }
     let mut entries: Vec<(String, String)> = Vec::new();
     if Path::new(&manifest_path).is_file() {
         let text = match read_text(&manifest_path) {
