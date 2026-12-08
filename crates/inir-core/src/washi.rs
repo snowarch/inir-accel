@@ -14,7 +14,7 @@ use crate::gomath;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub const VERSION: i32 = 32;
+pub const VERSION: i32 = 33;
 
 // ---------------------------------------------------------------- colour (colour.go)
 
@@ -1358,24 +1358,14 @@ impl Solver<'_> {
             pc.h = self.lang.neutral_hue;
         }
         let sign = if s.dark { 1.0 } else { -1.0 };
-        let mut base = pc;
-        if s.dark && base.l < APPS_NIGHT_L {
-            base = LCH { l: APPS_NIGHT_L, c: gmax(base.c, 0.004), h: base.h };
-        }
-        if let Some(c) = seed_lch(&self.req.seeds.wallpaper) {
-            if self.req.glass && c.c >= 0.02 && s.name != "ink" {
-                // Under glass a window beside the shell carries the frost's hue. Ink keeps its paper.
-                let frost = paper_of(self.lang, s, "wallpaper", self.req);
-                base.h = frost.h;
-                base.c = gmax(base.c, gmin(frost.c, if s.dark { 0.008 } else { 0.006 }));
-                pc.h = frost.h;
-            }
-        }
+        // A shared material is the solved opaque shell paper. Preserve its
+        // chroma and lightness; only the elevated application planes vary.
+        let base = parse_hex(&p.surface).unwrap_or_default().lch();
         let at = |d: f64, c_scale: f64| -> String {
             let mut q = base;
             let d = if s.dark { d * APPS_NIGHT_STEP } else { d };
             q.l = clamp_f(q.l + sign * d, 0.0, 1.0);
-            q.c = gmin(0.012, q.c * c_scale);
+            q.c = gmin(max_chroma(q.l, q.h), q.c * c_scale);
             q.rgb().hex()
         };
         let (al, hl, dl) = (accent.lch(), highlight.lch(), danger.lch());
@@ -1421,7 +1411,14 @@ impl Solver<'_> {
                 reads(need, x) && (s.dark || contrast(x, on_colour) >= READ_ON)
             })
         };
-        let primary = app_fill(&p.accent_fill, READ_TEXT, APPS_FILL_C[0], APPS_FILL_C[1]);
+        // AccentFill is intentionally a separate shell control role. Apps
+        // consume the resolved accent as text/selection; change its tone
+        // only if the app's own planes require additional contrast.
+        let primary = if reads_on(READ_TEXT, &app_ramp)(accent) {
+            accent
+        } else {
+            solve(s, al.h, al.c, al.l, reads_on(READ_TEXT, &app_ramp))
+        };
         let error_fill = app_fill(&p.danger_fill, READ_SHAPE, APPS_ALERT_C[0], APPS_ALERT_C[1]);
         let error_text = app_fill(&p.danger, READ_TEXT, APPS_ALERT_C[0], APPS_ALERT_C[1]);
         let tl = parse_hex(&p.text).unwrap_or_default().lch();
@@ -1445,8 +1442,8 @@ impl Solver<'_> {
             m.insert(k.to_string(), v);
         };
         // Dim is darker and Bright lighter in both polarities (at moves toward the ink: darker on paper).
-        put("background", at(0.0, 1.0));
-        put("surface", at(0.0, 1.0));
+        put("background", p.surface.clone());
+        put("surface", p.surface.clone());
         put("surfaceDim", at(-0.03 * sign, 1.0));
         put("surfaceBright", at(0.035 * sign, 1.0));
         put("surfaceContainerLowest", at(-0.012, 0.8));
@@ -1498,11 +1495,9 @@ impl Solver<'_> {
     }
 }
 
-const APPS_FILL_C: [f64; 2] = [0.12, 0.17];
 const PAPER_FILL_C: f64 = 0.12;
 const APPS_ALERT_C: [f64; 2] = [0.11, 0.12];
 const APPS_PAPER_FROM_L: f64 = 0.62;
-const APPS_NIGHT_L: f64 = 0.18;
 const APPS_NIGHT_STEP: f64 = 1.45;
 
 fn hexes(cs: &[RGB]) -> Vec<String> {

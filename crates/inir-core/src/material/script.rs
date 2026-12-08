@@ -1041,6 +1041,15 @@ pub fn run(argv: &[String], ctx: &Context) -> i32 {
 fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i32, Raise> {
     let darkmode = args.mode == "dark";
     let transparent = args.transparency == "transparent";
+    // Read the role handoff once. A generation acknowledges these exact
+    // bytes, not a later file that might land during wallpaper extraction.
+    let handoff = args.washi_roles.as_deref().and_then(|p| read_text(p).ok()?.ok()).and_then(|text| py::json_loads(&text));
+    let generation = handoff.as_ref().and_then(|doc| match doc.get("generation") {
+        Some(Json::Str(g)) if !g.is_empty() => Some(g.clone()),
+        _ => None,
+    });
+    let versioned = generation.is_some();
+
     let mut argb: Option<u32> = None;
     let mut hct: Option<Hct> = None;
 
@@ -1074,7 +1083,7 @@ fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i
         argb = Some(a);
         hct = Some(Hct::from_int(a));
     }
-    if let Some(seed) = seed_flag(&args.accent_seed) {
+    if let Some(seed) = seed_flag(&args.accent_seed).filter(|_| !versioned || argb.is_none()) {
         let a = hex_to_argb(&format!("#{seed}"))?;
         argb = Some(a);
         hct = Some(Hct::from_int(a));
@@ -1160,7 +1169,7 @@ fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i
         "surfaceContainerHighest",
     ];
     let seed_background = material.get_or("background", "").to_string();
-    if let Some(seed) = seed_flag(&args.surface_seed) {
+    if let Some(seed) = seed_flag(&args.surface_seed).filter(|_| !versioned) {
         let seed_hct = hct_of(&format!("#{seed}"))?;
         if (seed_hct.tone < 50.0) == darkmode && material.has("background") {
             let base_tone = hct_of(material.get_or("background", ""))?.tone;
@@ -1204,9 +1213,18 @@ fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i
         }
     }
 
+    let mut applied_generation = String::new();
     if let Some(roles_path) = args.washi_roles.clone() {
+        // Wallpaper seeds are captured before any versioned handoff
+        // overrides. Never let the app palette feed the shell solver.
         write_iris_seeds(&roles_path, &material, &seed_background)?;
-        apply_washi_roles(&roles_path, &mut material, darkmode)?;
+        if versioned {
+            if apply_washi_generation(handoff.as_ref().unwrap(), &args, &mut material, darkmode)? {
+                applied_generation = generation.unwrap_or_default();
+            }
+        } else {
+            apply_washi_roles(&roles_path, &mut material, darkmode)?;
+        }
     }
 
     let mut term = Dict::default();
@@ -1265,7 +1283,7 @@ fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i
     colours.update(&term);
 
     let seed_meta = |v: &Option<String>| seed_flag(v).map(|s| format!("#{}", s.to_lowercase())).unwrap_or_default();
-    let meta = Json::Obj(vec![
+    let mut meta_entries = vec![
         (
             "source".into(),
             Json::Str(if args.path.is_some() { "image" } else if args.color.is_some() { "color" } else { "unknown" }.into()),
@@ -1287,7 +1305,13 @@ fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i
         ("surface_seed".into(), Json::Str(seed_meta(&args.surface_seed))),
         ("accent_seed".into(), Json::Str(seed_meta(&args.accent_seed))),
         ("generated_by".into(), Json::Str("generate_colors_material.py".into())),
-    ]);
+    ];
+    if versioned {
+        // Presence is the capability marker; an empty value means no current
+        // role generation was consumed, not successful application.
+        meta_entries.push(("washi_generation".into(), Json::Str(applied_generation)));
+    }
+    let meta = Json::Obj(meta_entries);
     for (path, value) in [
         (&args.json_output, colours.json()),
         (&args.palette_output, palette.json()),
@@ -1328,6 +1352,115 @@ fn write_iris_seeds(roles_path: &str, material: &Dict, seed_background: &str) ->
         }
     }
     Ok(())
+}
+
+// Versioned iRiS handoff. Surface and accent sharing are independent. The
+// command flags also reflect the config snapshot, so an obsolete document
+// from a previous toggle cannot be acknowledged as the current generation.
+fn apply_washi_generation(doc: &Json, args: &Args, material: &mut Dict, darkmode: bool) -> Result<bool, Raise> {
+    fn field<'a>(doc: &'a Json, name: &str) -> &'a str {
+        match doc.get(name) { Some(Json::Str(s)) => s, _ => "" }
+    }
+    let seed = field(doc, "seed");
+    let accent = field(doc, "accent");
+    let mode = field(doc, "mode");
+    let expected_mode = if darkmode { "dark" } else { "light" };
+    let matches_flag = |value: &str, flag: &Option<String>| {
+        if value.is_empty() { return seed_flag(flag).is_none(); }
+        is_hex6(value, false) && seed_flag(flag).is_some_and(|f| f.eq_ignore_ascii_case(value.trim_start_matches('#')))
+    };
+    if mode != expected_mode || !matches_flag(seed, &args.surface_seed) || !matches_flag(accent, &args.accent_seed) {
+        return Ok(false);
+    }
+    if seed.is_empty() && accent.is_empty() {
+        return Ok(true);
+    }
+    if !seed.is_empty() {
+        let Some(roles) = doc.get("roles") else { return Ok(false) };
+        let paper = field(roles, "background");
+        if !is_hex6(paper, false) || (hct_of(seed)?.tone < 50.0) != darkmode {
+            return Ok(false);
+        }
+        let original = hct_of(paper)?;
+        let target = hct_of(seed)?;
+        // Fixed Design roles can change the shell's paper independently
+        // from the solver. Rebase the ramp on that paper, not its old hue.
+        const PLANES: &[&str] = &["surface", "surfaceDim", "surfaceBright", "surfaceVariant",
+            "surfaceContainerLowest", "surfaceContainerLow", "surfaceContainer", "surfaceContainerHigh", "surfaceContainerHighest"];
+        if PLANES.iter().any(|k| !is_hex6(field(roles, k), false)) {
+            return Ok(false);
+        }
+        material.set("background", seed.to_string());
+        for &key in PLANES {
+            let value = field(roles, key);
+            let colour = if key == "surface" { seed.to_string() }
+                else if paper.eq_ignore_ascii_case(seed) { value.to_string() }
+                else {
+                    let tone = (target.tone + hct_of(value)?.tone - original.tone).clamp(0.0, 100.0);
+                    rgb_hex(Hct::from_hct(target.hue, target.chroma, tone).argb)
+                };
+            material.set(key, colour);
+        }
+        for key in ["onBackground", "onSurface", "onSurfaceVariant", "outline", "outlineVariant", "inverseSurface", "inverseOnSurface"] {
+            let value = field(roles, key);
+            if is_hex6(value, false) { material.set(key, value.to_string()); }
+        }
+    }
+
+    let background = hex_to_argb(material.get_or("background", ""))?;
+    let mut worst = background;
+    for key in ["surface", "surfaceContainerLowest", "surfaceContainerLow", "surfaceContainer", "surfaceContainerHigh", "surfaceContainerHighest"] {
+        let Some(v) = material.get(key) else { continue };
+        let plane = hex_to_argb(v)?;
+        if darkmode == (relative_luminance(plane) > relative_luminance(worst)) { worst = plane; }
+    }
+    let limit = Some(if darkmode { 100.0 } else { 0.0 });
+    // Keep the original hue (and exact colour if it already reads) on the
+    // most demanding application plane, rather than re-solving the accent
+    // into a Material scheme and then overriding it a second time.
+    if !accent.is_empty() {
+        let anchor = hct_of(accent)?;
+        if !seed.is_empty() {
+            if let Some(roles) = doc.get("roles") {
+                if field(roles, "primary").eq_ignore_ascii_case(accent) {
+                    for key in ["onPrimary", "primaryContainer", "onPrimaryContainer", "inversePrimary"] {
+                        let value = field(roles, key);
+                        if is_hex6(value, false) { material.set(key, value.to_string()); }
+                    }
+                }
+            }
+        }
+        for key in ["primaryContainer", "primaryFixed", "primaryFixedDim", "inversePrimary"] {
+            if let Some(v) = material.get(key) {
+                let role = hct_of(v)?;
+                if difference_degrees(anchor.hue, role.hue) > 2.0 {
+                    material.set(key, rgb_hex(Hct::from_hct(anchor.hue, anchor.chroma.min(role.chroma), role.tone).argb));
+                }
+            }
+        }
+        material.set("primary", accent.to_string());
+        material.set("primaryPaletteKeyColor", accent.to_string());
+    }
+    for (key, need) in [("onBackground", 4.5), ("onSurface", 4.5), ("onSurfaceVariant", 4.5),
+        ("primary", 4.5), ("secondary", 4.5), ("tertiary", 4.5), ("error", 4.5), ("outline", 3.0)] {
+        if let Some(v) = material.get(key) {
+            material.set(key, rgb_hex(ensure_contrast(hex_to_argb(v)?, worst, need, darkmode, limit)));
+        }
+    }
+    if let Some(primary) = material.get("primary") { material.set("surfaceTint", primary.to_string()); }
+    for (on, fill) in [("onPrimary", "primary"), ("onPrimaryContainer", "primaryContainer"),
+        ("onPrimaryFixed", "primaryFixed"), ("onPrimaryFixedVariant", "primaryFixedDim"),
+        ("onSecondary", "secondary"), ("onSecondaryContainer", "secondaryContainer"),
+        ("onTertiary", "tertiary"), ("onTertiaryContainer", "tertiaryContainer"), ("onError", "error"),
+        ("inverseOnSurface", "inverseSurface"), ("inversePrimary", "inverseSurface")] {
+        if let (Some(ink), Some(ground)) = (material.get(on), material.get(fill)) {
+            let bg = hex_to_argb(ground)?;
+            let side = contrast_ratio(0xffffffff, bg) >= contrast_ratio(0xff000000, bg);
+            let adjusted = ensure_contrast(hex_to_argb(ink)?, bg, 4.5, side, Some(if side { 100.0 } else { 0.0 }));
+            material.set(on, rgb_hex(adjusted));
+        }
+    }
+    Ok(true)
 }
 
 fn apply_washi_roles(roles_path: &str, material: &mut Dict, darkmode: bool) -> Result<(), Raise> {
