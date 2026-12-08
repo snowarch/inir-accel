@@ -12,6 +12,8 @@ use std::path::Path;
 /// Where the original's own warnings point (`<venv site-packages>/PIL/Image.py`), while a venv has Pillow.
 pub struct Context {
     pub site_packages: Option<String>,
+    pub emit_scss: bool,
+    pub published_dir: Option<std::path::PathBuf>,
 }
 
 const PROG: &str = "generate_colors_material.py";
@@ -112,6 +114,7 @@ impl Num {
     }
 }
 
+#[derive(Clone)]
 struct Args {
     path: Option<String>,
     size: i64,
@@ -1012,6 +1015,48 @@ pub fn run(argv: &[String], ctx: &Context) -> i32 {
             return 0;
         }
     };
+    run_args(args, ctx)
+}
+
+// Both palette producers use the same solver. The publication command owns
+// staging paths; the standalone material-colors CLI retains its old interface.
+pub(super) fn generate_to_stage(
+    argv: &[String], stage: &Path, templates: &str, force_dark: bool, ctx: &Context,
+) -> i32 {
+    let Parsed::Args(mut args) = parse_args(argv) else {
+        eprintln!("material-publish: invalid generation arguments");
+        return 2;
+    };
+    let output = |name: &str| Some(stage.join(name).to_string_lossy().into_owned());
+    let force_dark = force_dark && args.mode != "dark";
+    let mut terminal = (*args).clone();
+    args.json_output = output("colors.json");
+    args.palette_output = output("palette.json");
+    args.app_palette_output = output("app-palette.json");
+    args.terminal_output = output("terminal.json");
+    args.meta_output = output("theme-meta.json");
+    args.scss_output = output("material_colors.scss");
+    args.render_templates = (!templates.is_empty()).then(|| templates.to_owned());
+    let code = run_args(*args, ctx);
+    if code != 0 || !force_dark {
+        return code;
+    }
+    // Preserve the previous dark-terminal contract, without a second process
+    // or a second write to the light shell's iRiS handoff.
+    terminal.mode = "dark".into();
+    terminal.washi_roles = None;
+    terminal.surface_seed = None;
+    terminal.json_output = None;
+    terminal.palette_output = None;
+    terminal.app_palette_output = None;
+    terminal.meta_output = None;
+    terminal.render_templates = None;
+    terminal.terminal_output = output("terminal.json");
+    terminal.scss_output = output("material_colors.scss");
+    run_args(terminal, ctx)
+}
+
+fn run_args(args: Args, ctx: &Context) -> i32 {
     // --debug's colour table was the original's alone: the run prints its usual output.
     let image = match &args.path {
         Some(p) => match pixels::open(p) {
@@ -1263,7 +1308,7 @@ fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i
     if let Some(p) = &args.scss_output {
         write_file(p, &scss)?;
     }
-    {
+    if ctx.emit_scss {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(scss.as_bytes());
@@ -1325,7 +1370,7 @@ fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i
     }
 
     if let Some(dir) = args.render_templates.clone().filter(|d| !d.is_empty()) {
-        return render_templates(&args, &dir, &s, hct, argb, darkmode, &material, &app_palette);
+        return render_templates(&args, ctx, &dir, &s, hct, argb, darkmode, &material, &app_palette);
     }
     Ok(0)
 }
@@ -1617,6 +1662,7 @@ fn py_hex2(v: i64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_templates(
     args: &Args,
+    ctx: &Context,
     dir: &str,
     s: &Scheme,
     hct: Hct,
@@ -1638,6 +1684,11 @@ fn render_templates(
         let mut resolved = py::abspath(&py::expanduser(p));
         if resolved.ends_with(".tmp") {
             resolved.truncate(resolved.len() - 4);
+        }
+        if let Some(dir) = &ctx.published_dir {
+            if let Some(name) = Path::new(&resolved).file_name() {
+                managed.push(py::abspath(&dir.join(name).to_string_lossy()));
+            }
         }
         managed.push(resolved);
     }

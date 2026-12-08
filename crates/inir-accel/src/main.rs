@@ -82,6 +82,8 @@ fn main() {
     let code = match sub {
         "washi" => cmd_washi(rest),
         "material-colors" | "colors" => cmd_material_colors(rest),
+        "preset-publish" => material::publication::preset_cli(rest),
+        "material-publish" => material::publication::material_cli(rest),
         "__material-probe" => material::probe(rest),
         "__region-probe" => region::probe(rest),
         "region" | "least-busy-region" => cmd_region(rest),
@@ -242,6 +244,8 @@ fn print_help() {
 Usage:
   inir-accel washi [--request '<json>' | --default] [--out <file>]
   inir-accel material-colors [--path <img> | --color <hex>] [--mode dark|light] [--scheme <name>] ...
+  inir-accel preset-publish CONFIG GENERATED REQUEST_JSON
+  inir-accel material-publish GENERATED TEMPLATES FORCE_DARK [material-colors options]
   inir-accel region [--luma-grid <cell> | --largest-region | --color-only] [--screen-width W] [--screen-height H] <img>
   inir-accel thumbgen-check <source> <output>...
   inir-accel thumbgen-one <source> <size> [--replace]
