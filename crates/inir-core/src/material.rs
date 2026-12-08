@@ -11,6 +11,7 @@ mod quantize;
 mod scheme;
 mod script;
 pub mod publication;
+pub mod switchwall;
 
 /// The exit code that tells the shim to run the original script instead (a script it wasn't transcribed from).
 pub const DELEGATE: i32 = 125;
@@ -136,7 +137,7 @@ pub fn run_script(script: &str, args: &[String]) -> i32 {
 
 /// `inir-accel material-colors ...`, the script's arguments without the script check.
 pub fn run_cli(args: &[String]) -> i32 {
-    script::run(args, &script::Context { site_packages: site_packages(), emit_scss: true, published_dir: None })
+    script::run(args, &script::Context { deferred_templates: None, site_packages: site_packages(), emit_scss: true, published_dir: None })
 }
 
 /// The QML plugin's in-process entry (`InirNative.generateMaterialColors`), which nothing in the shell calls: the

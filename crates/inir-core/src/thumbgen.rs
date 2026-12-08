@@ -229,6 +229,85 @@ fn still_current(path: &Path, stamp: &SourceStamp) -> bool {
     record.trim_end() == format!("still-v1\n{}\n{}", stamp.identity(), output)
 }
 
+/// Build the same representative JPEG used by the shell and colour solver.
+pub(crate) fn video_still(source: &Path, out: &Path, force: bool) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stamp = source_stamp(source)?;
+    if fs::metadata(out).is_ok_and(|m| m.dev() == stamp.device && m.ino() == stamp.inode) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "media output would overwrite its source"));
+    }
+    if stamp.size == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty media"));
+    }
+    if !force && still_current(out, &stamp) {
+        return Ok(());
+    }
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let stage = parent.join(format!(".still-{}-{tick}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&stage)?;
+    let tmp = stage.join("frame.jpg");
+    let record = stage.join("record");
+    let result = (|| {
+        let frame = |thumbnail: bool| {
+            let mut cmd = Command::new("timeout");
+            cmd.args(["-k", "2", "20", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
+            if thumbnail { cmd.args(["-ss", "1"]); }
+            cmd.arg("-i").arg(source);
+            if thumbnail { cmd.args(["-vf", "thumbnail=n=30"]); }
+            cmd.args(["-frames:v", "1", "-update", "1", "-q:v", "2"]).arg(&tmp);
+            cmd.status().is_ok_and(|s| s.success())
+                && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
+        };
+        let made = if is_video(source) {
+            frame(true)
+        } else {
+            Command::new("timeout").args(["-k", "2", "20", "magick"])
+                .arg(format!("{}[0]", source.display())).args(["-quality", "95"]).arg(&tmp)
+                .output().is_ok_and(|s| s.status.success())
+                && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
+        };
+        if !made {
+            fs::write(&tmp, [])?;
+            if !frame(false) {
+                return Err(io::Error::other("cannot extract media still"));
+            }
+        }
+        if image::image_dimensions(&tmp).is_err() {
+            return Err(io::Error::other("invalid representative JPEG"));
+        }
+        let m = fs::metadata(&tmp)?;
+        let output = format!("{}:{}:{}:{}:{:09}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        fs::write(&record, format!("still-v1\n{}\n{}\n", stamp.identity(), output))?;
+        if source_stamp(source)? != stamp {
+            return Err(io::Error::other("media source changed during extraction"));
+        }
+        fs::rename(&tmp, out)?;
+        fs::rename(&record, format!("{}.inir-cache", out.display()))?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&record);
+    let _ = fs::remove_dir(&stage);
+    result
+}
+
+pub fn still_cli(args: &[String]) -> i32 {
+    if args.len() == 1 && args[0] == "--capability" { println!("video-still-native-v1"); return 0; }
+    let (force, args) = if args.first().is_some_and(|s| s == "--again") {
+        (true, &args[1..])
+    } else {
+        (false, args)
+    };
+    let [src, out] = args else { return 2; };
+    match video_still(Path::new(src), Path::new(out), force) {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("video-still: {e}"); 1 }
+    }
+}
+
 fn source_uri(path: &Path) -> String {
     format!("file://{}", path.to_string_lossy().split('/').map(quote_segment).collect::<Vec<_>>().join("/"))
 }

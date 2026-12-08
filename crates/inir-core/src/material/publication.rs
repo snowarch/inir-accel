@@ -32,7 +32,7 @@ fn object(text: &str) -> io::Result<Value> {
     Ok(value)
 }
 
-fn lock(dir: &Path) -> io::Result<File> {
+pub(super) fn lock(dir: &Path) -> io::Result<File> {
     fs::create_dir_all(dir)?;
     let file = OpenOptions::new()
         .read(true)
@@ -222,22 +222,35 @@ fn publish_material(
     args: &[String],
 ) -> io::Result<()> {
     let _lock = generation_lock(dir)?;
+    publish_material_locked(dir, templates, force_dark, args, || Ok(true)).map(|_| ())
+}
+
+// The native wallpaper coordinator owns the same generation lock while it
+// selects the source and reads the configuration. Recheck Auto at publication.
+pub(super) fn publish_material_locked(
+    dir: &Path,
+    templates: &str,
+    force_dark: bool,
+    args: &[String],
+    current: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
     let stage = Stage::new(dir)?;
-    let code = script::generate_to_stage(
-        args,
-        &stage.path,
-        templates,
-        force_dark,
-        &script::Context {
-            site_packages: super::site_packages(),
-            emit_scss: false,
-            published_dir: Some(dir.to_path_buf()),
-        },
-    );
+    let ctx = script::Context {
+        site_packages: super::site_packages(),
+        emit_scss: false,
+        published_dir: Some(dir.to_path_buf()),
+        deferred_templates: Some(std::cell::RefCell::new(Vec::new())),
+    };
+    let code = script::generate_to_stage(args, &stage.path, templates, force_dark, &ctx);
     if code != 0 {
         return Err(invalid("material generation failed"));
     }
-    stage.publish(dir, false)
+    if !current()? { return Ok(false); }
+    if !script::publish_templates(&ctx) {
+        return Err(invalid("template publication failed"));
+    }
+    stage.publish(dir, false)?;
+    Ok(true)
 }
 
 pub fn material_cli(args: &[String]) -> i32 {

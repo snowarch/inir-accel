@@ -11,6 +11,7 @@ use std::path::Path;
 
 /// Where the original's own warnings point (`<venv site-packages>/PIL/Image.py`), while a venv has Pillow.
 pub struct Context {
+    pub deferred_templates: Option<std::cell::RefCell<Vec<(String, String)>>>,
     pub site_packages: Option<String>,
     pub emit_scss: bool,
     pub published_dir: Option<std::path::PathBuf>,
@@ -1866,19 +1867,43 @@ fn render_templates(
             }
             whole.to_string()
         });
-        let parent = py::dirname(&out_path);
-        if !parent.is_empty() {
-            std::fs::create_dir_all(&parent).map_err(|e| os_error(&e, &parent))?;
+        if let Some(deferred) = &ctx.deferred_templates {
+            deferred.borrow_mut().push((out_path, rendered));
+        } else {
+            write_template(&out_path, &rendered)?;
         }
-        if std::fs::symlink_metadata(&out_path).is_ok_and(|m| m.file_type().is_symlink()) {
-            eprintln!("[render-templates] Replacing symlink with regular file: {out_path}");
-            std::fs::remove_file(&out_path).map_err(|e| os_error(&e, &out_path))?;
-        }
-        write_file(&out_path, &rendered)?;
         rendered_count += 1;
     }
     if rendered_count > 0 {
         eprintln!("[render-templates] Rendered {rendered_count} template(s)");
     }
     Ok(0)
+}
+
+
+// Standalone material-colors keeps its original template side effects;
+// managed generations delay these writes until their identity is rechecked.
+fn write_template(out_path: &str, rendered: &str) -> Result<(), Raise> {
+    let parent = py::dirname(out_path);
+    if !parent.is_empty() {
+        std::fs::create_dir_all(&parent).map_err(|e| os_error(&e, &parent))?;
+    }
+    if std::fs::symlink_metadata(out_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        eprintln!("[render-templates] Replacing symlink with regular file: {out_path}");
+        std::fs::remove_file(out_path).map_err(|e| os_error(&e, out_path))?;
+    }
+    write_file(out_path, rendered)?;
+    Ok(())
+}
+
+pub(super) fn publish_templates(ctx: &Context) -> bool {
+    if let Some(deferred) = &ctx.deferred_templates {
+        for (path, rendered) in deferred.borrow().iter() {
+            if write_template(path, rendered).is_err() {
+                eprintln!("[render-templates] Failed to publish {path}");
+                return false;
+            }
+        }
+    }
+    true
 }
