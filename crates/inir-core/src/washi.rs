@@ -1,20 +1,20 @@
 //! iRiS's palette solver, ported line for line from the Go inir had until 3.0 (`scripts/colors/washi`, Version 32): the same
-//! request gives the same bytes (test/parity.py holds the two together). Every role of every scheme (dark, ink, light)
+//! request gives the same shell roles (test/parity.py also checks the revised app roles). Every scheme (dark, ink, light)
 //! comes from what the person chose and the seeds the wallpaper and the colour theme give.
 //!
-//! The places this port may differ are opt-in. `Options::warm_neutrals` gives the quiet neutrals (secondary and
+//! The application palette shares the shell paper and readable resolved accent (iNiR #353). Other changes are opt-in. `Options::warm_neutrals` gives the quiet neutrals (secondary and
 //! tertiary text, the apps' variant and outline) a sand undertone. A request that sends the wallpaper's colours
 //! (`seeds.colours`) takes its accent, highlight and widget data from the wallpaper's colour families
 //! (`colour_families`), keeps a highlight 30° or more from the accent in every language, reads `vibrance` as
-//! Intensity (every colour's chroma alike) and gives a wallpaper with no colour a grey. Without either, the output is
-//! the Go solver's.
+//! Intensity (every colour's chroma alike) and gives a wallpaper with no colour a grey. Without either, the shell
+//! roles are the Go solver's.
 
 use crate::gojson::{self, Value};
 use crate::gomath;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub const VERSION: i32 = 33;
+pub const VERSION: i32 = 34;
 
 // ---------------------------------------------------------------- colour (colour.go)
 
@@ -1414,10 +1414,17 @@ impl Solver<'_> {
         // AccentFill is intentionally a separate shell control role. Apps
         // consume the resolved accent as text/selection; change its tone
         // only if the app's own planes require additional contrast.
-        let primary = if reads_on(READ_TEXT, &app_ramp)(accent) {
-            accent
+        let app_planes: Vec<RGB> = [
+            p.surface.clone(), at(0.02, 1.0), at(0.04, 1.05), at(0.065, 1.1), at(0.09, 1.15),
+        ].iter().map(|hex| parse_hex(hex).unwrap_or_default()).collect();
+        let resolved = parse_hex(&p.accent).unwrap_or_default();
+        // Test the published RGB bytes, not an unquantized intermediate or
+        // a translucent shell ground which applications never use.
+        let readable = |x: RGB| reads_on(READ_TEXT, &app_planes)(parse_hex(&x.hex()).unwrap_or_default());
+        let primary = if readable(resolved) {
+            resolved
         } else {
-            solve(s, al.h, al.c, al.l, reads_on(READ_TEXT, &app_ramp))
+            solve(s, al.h, al.c, al.l, readable)
         };
         let error_fill = app_fill(&p.danger_fill, READ_SHAPE, APPS_ALERT_C[0], APPS_ALERT_C[1]);
         let error_text = app_fill(&p.danger, READ_TEXT, APPS_ALERT_C[0], APPS_ALERT_C[1]);

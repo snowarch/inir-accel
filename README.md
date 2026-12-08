@@ -2,7 +2,7 @@
 
 What [iNiR](https://github.com/snowarch/iNiR) runs in the background, in Rust: wallpaper colours, the busy-region
 sampler behind desktop widgets, thumbnails, sensors, app search, YouTube Music, lyrics, keybinds and most of what used
-to be a Python or Go helper. Same output, byte for byte, a lot less waiting.
+to be a Python or Go helper. The original contracts, with targeted corrections and a lot less waiting.
 
 It sits next to the other pieces of iNiR and does not step on them:
 
@@ -15,7 +15,7 @@ It sits next to the other pieces of iNiR and does not step on them:
 ## What's inside
 
 - `crates/inir-core`: the work.
-  - `washi.rs`, `material.rs`: the washi solver (Version 32: `washi`, `iris`, `airisu`, `material:*`) and Material
+  - `washi.rs`, `material.rs`: the washi solver (Version 34: `washi`, `iris`, `airisu`, `material:*`) and Material
     colours from a wallpaper (HCT, the quantizer, all 9 schemes, terminal colours and templates), ported to the byte,
     with Go's float maths and JSON in `gomath.rs` and `gojson.rs`.
   - `region.rs`, `findregions.rs`, `thumbgen.rs`: the screen fits and `--luma-grid` the widgets read (cached in
@@ -68,7 +68,7 @@ scripts/activate-accelerators.sh uninstall   # puts the original python3 and Go 
 `~/.local/share/inir/accel/` and that one link, so `uninstall` leaves the shell exactly as it was. For `Inir.Native` in your own QML, `scripts/activate-accelerators.sh env` prints the
 `PATH` and `QML2_IMPORT_PATH` lines.
 
-Colours match the original by default. If you want the quiet greys (secondary text, outlines) to lean sandy with the
+Shell colours match the original by default. Since version 33, shared iRiS application roles use the shell paper and readable resolved accent; version 34 checks the published RGB on the actual application planes. If you want the quiet greys (secondary text, outlines) to lean sandy with the
 Warmth slider, set `{"warmNeutrals": true}` in `~/.config/inir-accel/options.json` or `INIR_ACCEL_WARM_NEUTRALS=1`.
 More in [docs/COLOR_WARMTH.md](docs/COLOR_WARMTH.md).
 
@@ -76,7 +76,7 @@ More in [docs/COLOR_WARMTH.md](docs/COLOR_WARMTH.md).
 
 `test/parity.py` runs every case twice, once through the original (the Go washi and theme generators built from the
 last iNiR commit that had them, Python ports through a v2.33 venv's real Python) and once through inir-accel the way the shell reaches it, each in its own HOME and XDG dirs, and compares stdout, stderr,
-exit code and every file written. A port that gives up and falls back to Python counts as delegated, not equal.
+exit code and every file written. For washi version 34, the original version 32 shell roles must remain identical as JSON data; the deliberately revised application roles must keep their keys, match the shell paper, preserve readable accents and satisfy contrast. The Go-only suite needs no legacy Python venv. A port that gives up and falls back to Python counts as delegated, not equal.
 
 ```sh
 python3 test/parity.py            # all 12: washi, material, region, findregions, the theme generators, niriconfig...

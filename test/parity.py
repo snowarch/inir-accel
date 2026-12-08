@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Byte parity of inir-accel's helpers against the originals they replace.
+"""Parity of inir-accel's helpers against the originals they replace.
 
     test/parity.py [washi] [material] [region] [findregions] [opencode] [vscode] [zed] [terminals] [claude] [system24] [cover] [niriconfig]
                    [--quick] [--keep] [-j N]
@@ -7,7 +7,8 @@
 Every case runs twice, once through the original (washi and the themegens built from the Go the shell had, its
 tree while it has it, else the last commit that did; Material, region and findregions through the venv's real Python) and once through inir-accel the way the shell reaches it (the inir-washi symlink and
 the venv's python3 shim). Each run gets its own HOME and XDG dirs, so nothing touches the real session. A case passes
-only when stdout, stderr, the exit code and every file the run leaves behind are byte for byte the same. The shim's
+when stdout, stderr, the exit code and every file the run leaves behind are byte for byte the same, except
+for the intentionally revised washi application roles, whose semantics are checked separately. The shim's
 fallback to real Python points at a stub that fails, so a port that gives up shows as a failure instead of a pass.
 
 Environment: PARITY_SEED and PARITY_WASHI_N widen the generated corpus; INIR_SHELL (default ~/.config/quickshell/inir), ACCEL (default the release build, else bin/inir-accel),
@@ -223,6 +224,63 @@ def build_go_washi(work: Path) -> Path:
     return exe
 
 
+def colour_contrast(a: str, b: str) -> float:
+    def luminance(c):
+        channels = [int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        return sum(w * (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4)
+                   for v, w in zip(channels, (0.2126, 0.7152, 0.0722)))
+    low, high = sorted((luminance(a), luminance(b)))
+    return (high + 0.05) / (low + 0.05)
+
+
+def compare_washi(orig: Run, port: Run) -> list:
+    """V34 deliberately changes app roles; the rest of the V32 solve is unchanged."""
+    if orig.rc or port.rc:
+        return compare(orig, port, what=("rc", "stdout", "files"))
+    try:
+        before, after = json.loads(orig.stdout), json.loads(port.stdout)
+        if before["version"] != 32 or after["version"] != 34:
+            return ["  unexpected washi solver versions (expected 32 -> 34)"]
+        problems = []
+        path = "out/iris-washi.json"
+        if orig.files.get(path) != orig.stdout.rstrip(b"\n") or port.files.get(path) != port.stdout.rstrip(b"\n"):
+            problems.append("  saved palette is not the stdout palette")
+        if before["schemes"].keys() != after["schemes"].keys():
+            return problems + ["  scheme set changed"]
+        for name, palette in after["schemes"].items():
+            old = before["schemes"][name]["apps"]
+            apps = palette["apps"]
+            if old.keys() != apps.keys() or not all(re.fullmatch(r"#[0-9a-fA-F]{6}", c) for c in apps.values()):
+                problems.append(f"  {name}: app role set or RGB encoding changed")
+                continue
+            if apps["background"] != palette["surface"] or apps["surface"] != palette["surface"]:
+                problems.append(f"  {name}: application paper differs from shell paper")
+            for key in ("primaryContainer", "onPrimaryContainer", "success", "shadow", "scrim"):
+                if apps[key] != old[key]:
+                    problems.append(f"  {name}: unaffected app role {key} changed")
+            planes = [apps[k] for k in ("background", "surfaceContainerLow", "surfaceContainer",
+                                       "surfaceContainerHigh", "surfaceContainerHighest")]
+            if min(colour_contrast(apps["primary"], c) for c in planes) < 4.49:
+                problems.append(f"  {name}: accent contrast on application planes below 4.5")
+            if colour_contrast(apps["onPrimary"], apps["primary"]) < 4.49:
+                problems.append(f"  {name}: on-primary contrast below 4.5")
+            if min(colour_contrast(palette["accent"], c) for c in planes) >= 4.5 and apps["primary"] != palette["accent"]:
+                problems.append(f"  {name}: readable shell accent was unnecessarily changed")
+        # Compare every field outside the explicitly revised app-role contract,
+        # including the request, style swatches and all shell palette roles.
+        before["version"] = after["version"]
+        for name in before["schemes"]:
+            before["schemes"][name]["apps"] = after["schemes"][name]["apps"]
+        if before != after:
+            problems.append("  non-app palette drift\n" + describe(json.dumps(before).encode(), json.dumps(after).encode()))
+        # No other output may differ. Stdout/file content has already been checked.
+        problems += compare(Run(orig.rc, b"", orig.stderr, {k: v for k, v in orig.files.items() if k != path}),
+                            Run(port.rc, b"", port.stderr, {k: v for k, v in port.files.items() if k != path}))
+        return problems
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f"  malformed palette: {exc}"]
+
+
 def washi_suite(work: Path, quick: bool, jobs: int):
     go = build_go_washi(work)
     bindir = work / "accel-bin"
@@ -246,7 +304,7 @@ def washi_suite(work: Path, quick: bool, jobs: int):
         # Go and Rust word their errors differently; for a refused request only the code and stdout count.
         what = ("rc", "stdout", "files") if req in ("__noargs__", "{not json") else ("rc", "stdout", "stderr", "files")
         shutil.rmtree(work / "washi" / str(i), ignore_errors=True)
-        return i, req, compare(*res, what=what)
+        return i, req, compare(*res, what=what) if req in ("__noargs__", "{not json") else compare_washi(*res)
 
     return list(pmap(one, cases, jobs))
 
@@ -1073,7 +1131,9 @@ def main():
     jobs = int(args[args.index("-j") + 1]) if "-j" in args else max(2, (os.cpu_count() or 4) - 2)
     every = ("washi", "material", "region", "findregions", "opencode", "vscode", "zed", "terminals", "claude", "system24", "cover", "niriconfig")
     suites = [a for a in args if a in every] or list(every)
-    for need in (ACCEL, REAL_PY, SHELL):
+    # The Go-only washi suite must run on current installs without a legacy Python venv.
+    needs = (ACCEL, SHELL) if suites == ["washi"] else (ACCEL, REAL_PY, SHELL)
+    for need in needs:
         if not need.exists():
             sys.exit(f"parity: missing {need}")
     work = Path(tempfile.mkdtemp(prefix="inir-accel-parity-", dir=os.environ.get("PARITY_TMP")))
@@ -1085,7 +1145,7 @@ def main():
                        "claude": claude_suite, "system24": system24_suite, "cover": cover_suite, "niriconfig": niriconfig_suite}[name](work, quick, jobs)
             bad = [r for r in results if r[2]]
             delegated = [r for r in bad if r[2][0].startswith("  delegated")]
-            print(f"\n== {name}: {len(results) - len(bad)} of {len(results)} cases identical"
+            print(f"\n== {name}: {len(results) - len(bad)} of {len(results)} cases passed"
                   + (f", {len(delegated)} delegated to the original" if delegated else ""))
             for case, label, problems in bad[:12]:
                 print(f"-- case {case}: {str(label)[:150]}")

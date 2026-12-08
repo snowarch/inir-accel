@@ -1,7 +1,6 @@
 # Warm neutrals (opt-in)
 
-`inir-accel washi` gives the same bytes as the Go solver inir had until 3.0 (`scripts/colors/washi`, Version 32); `test/parity.py`
-holds the two together. The warm stone/sand look an earlier version baked into every palette is now a separate,
+`inir-accel washi` preserves the shell palette of the Go solver inir had until 3.0 (`scripts/colors/washi`, Version 32). The version 34 application palette shares the shell paper and readable resolved accent (iNiR #353); `test/parity.py` checks unchanged shell roles and the revised app contract. The warm stone/sand look an earlier version baked into every palette is now a separate,
 visible option, off by default.
 
 ## What it changes
