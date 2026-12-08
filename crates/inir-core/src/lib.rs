@@ -4,6 +4,7 @@
 
 pub mod addplugin;
 pub mod aimodels;
+pub mod app_theming;
 pub mod apps;
 pub mod cdp;
 pub mod claude_theme;

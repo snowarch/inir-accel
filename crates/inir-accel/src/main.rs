@@ -85,6 +85,8 @@ fn main() {
         "preset-publish" => material::publication::preset_cli(rest),
         "material-publish" => material::publication::material_cli(rest),
         "switchwall-native" => material::switchwall::run_cli(rest),
+        "applycolor-native" => inir_core::app_theming::run_cli(rest),
+        "firefox-theme-native" => inir_core::app_theming::firefox_cli(rest),
         "video-still-native" => thumbgen::still_cli(rest),
         "__wallpaper-upscale" => material::switchwall::upscale_cli(rest),
         "__material-probe" => material::probe(rest),
