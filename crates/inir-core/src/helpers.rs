@@ -702,29 +702,35 @@ pub fn run_resolve_audio_source_cli(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let Ok(blocked_apps) = serde_json::from_str::<Vec<String>>(&blocked_json) else {
-        return 3;
-    };
-    let blocked_apps: Vec<String> = blocked_apps.into_iter()
+    match resolve_audio_source(&desktop_entry, &blocked_json) {
+        Some((_, source)) => {
+            if verified_source {
+                println!("verified:{source}");
+            } else {
+                println!("{source}");
+            }
+            0
+        }
+        None => 3,
+    }
+}
+
+// The resolver and Cava config publisher use the same backend observation.
+// Never re-query the server merely to choose the input method.
+fn resolve_audio_source(desktop_entry: &str, blocked_json: &str) -> Option<(bool, String)> {
+    let blocked_apps: Vec<String> = serde_json::from_str::<Vec<String>>(blocked_json).ok()?
+        .into_iter()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .collect();
-    let print_source = |source: &str| {
-        if verified_source {
-            println!("verified:{source}");
-        } else {
-            println!("{source}");
-        }
-    };
-    let Some(server_info) = run_cmd(&["pactl", "info"]) else { return 3 };
-    let Some(client_list) = run_cmd(&["pactl", "list", "clients"]) else { return 3 };
-    let Some(stream_list) = run_cmd(&["pactl", "list", "sink-inputs"]) else { return 3 };
-    let Some(sink_list) = run_cmd(&["pactl", "list", "sinks"]) else { return 3 };
+    let server_info = run_cmd(&["pactl", "info"])?;
+    let client_list = run_cmd(&["pactl", "list", "clients"])?;
+    let stream_list = run_cmd(&["pactl", "list", "sink-inputs"])?;
+    let sink_list = run_cmd(&["pactl", "list", "sinks"])?;
     let clients = parse_clients(&client_list);
     let streams = parse_sink_inputs(&stream_list, &clients);
     let sink_monitors = parse_sink_monitors(&sink_list);
-    let hints = hint_binaries(&desktop_entry);
-
+    let hints = hint_binaries(desktop_entry);
     let on_pipewire = server_info.contains("PipeWire");
     let mut ranked: Vec<(i32, &SinkInput)> = streams
         .iter()
@@ -733,8 +739,7 @@ pub fn run_resolve_audio_source_cli(args: &[String]) -> i32 {
     ranked.sort_by(|a, b| (b.0, b.1.index).cmp(&(a.0, a.1.index)));
 
     if let Some(source) = pick_capture_source(&ranked, &streams, &sink_monitors, &blocked_apps, on_pipewire) {
-        print_source(&source);
-        return 0;
+        return Some((on_pipewire, source));
     }
 
     if !blocked_apps.is_empty() && !hints.is_empty() {
@@ -745,22 +750,62 @@ pub fn run_resolve_audio_source_cli(args: &[String]) -> i32 {
             .collect();
         fallback.sort_by(|a, b| (b.0, b.1.index).cmp(&(a.0, a.1.index)));
         if let Some(source) = pick_capture_source(&fallback, &streams, &sink_monitors, &blocked_apps, on_pipewire) {
-            print_source(&source);
-            return 0;
+            return Some((on_pipewire, source));
         }
     }
 
     if !blocked_apps.is_empty() {
-        return 3;
+        return None;
     }
-    let Some(sink) = run_cmd(&["pactl", "get-default-sink"]) else { return 3 };
+    let sink = run_cmd(&["pactl", "get-default-sink"])?;
     let monitor = format!("{}.monitor", sink.trim());
-    if sink_monitors.values().any(|name| name == &monitor) {
-        print_source(&monitor);
-        0
-    } else {
-        return 3;
+    sink_monitors.values().any(|name| name == &monitor).then_some((on_pipewire, monitor))
+}
+
+fn cava_config(source: &str, pipewire: bool, fps: u32, sensitivity: u32, bars: u32, stereo: bool) -> Option<String> {
+    if source.is_empty() || source == "auto" || source.chars().any(char::is_control)
+        || fps == 0 || sensitivity == 0 || bars == 0 {
+        return None;
     }
+    let method = if pipewire { "pipewire" } else { "pulse" };
+    let channels = if stereo { "stereo" } else { "mono" };
+    Some(format!("[general]\nframerate = {fps}\nsensitivity = {sensitivity}\nautosens = 1\nbars = {bars}\n\n[input]\nmethod = {method}\nsource = {source}\n\n[output]\nmethod = raw\nraw_target = /dev/stdout\ndata_format = ascii\nchannels = {channels}\nmono_option = average\n\n[smoothing]\nnoise_reduction = 20\n"))
+}
+
+fn publish_cava_config(path: &Path, config: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing config filename"))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    // A private, same-directory temporary file and atomic replacement; a
+    // failed generation never changes the previous config or leaves a temp.
+    for n in 0..100 {
+        let tmp = dir.join(format!(".{}.{}.{n}", name.to_string_lossy(), std::process::id()));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let result = file.write_all(config.as_bytes()).and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() { let _ = fs::remove_file(&tmp); }
+        return result;
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "Cava config temporary files exhausted"))
+}
+
+/// Same arguments and config bytes as generate_config.sh. A distinct success
+/// prefix lets the caller detect older binaries that print help and exit 0.
+pub fn run_cava_config_cli(args: &[String]) -> i32 {
+    let [output, fps, sensitivity, bars, stereo, desktop_entry, blocked_json] = args else { return 2 };
+    let (Ok(fps), Ok(sensitivity), Ok(bars)) = (fps.parse::<u32>(), sensitivity.parse::<u32>(), bars.parse::<u32>()) else { return 2 };
+    let stereo = match stereo.as_str() { "true" => true, "false" => false, _ => return 2 };
+    let Some((pipewire, source)) = resolve_audio_source(desktop_entry, blocked_json) else { return 3 };
+    let Some(config) = cava_config(&source, pipewire, fps, sensitivity, bars, stereo) else { return 3 };
+    if let Err(e) = publish_cava_config(Path::new(output), &config) {
+        eprintln!("cava-config: {e}");
+        return 1;
+    }
+    print!("CAVA_CONFIG\n{config}");
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,6 +1403,21 @@ pub fn check_ipc_socket_alive() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cava_config_preserves_backend_channels_and_rejects_invalid_source() {
+        let config = cava_config("42", true, 60, 100, 64, true).unwrap();
+        assert!(config.contains("method = pipewire\nsource = 42\n"));
+        assert!(config.contains("channels = stereo\n"));
+        let config = cava_config("speaker.monitor", false, 75, 120, 50, false).unwrap();
+        assert!(config.contains("method = pulse\nsource = speaker.monitor\n"));
+        assert!(config.contains("channels = mono\n"));
+        for source in ["", "auto", "x\nmethod = pulse"] {
+            assert!(cava_config(source, true, 60, 100, 64, true).is_none());
+        }
+        assert!(cava_config("42", true, 0, 100, 64, true).is_none());
+        assert_eq!(run_cava_config_cli(&[]), 2);
+    }
 
     #[test]
     fn test_strip_markup_order_and_tag_boundary() {

@@ -98,6 +98,7 @@ fn main() {
         "claude-code-theme" => cmd_claude_code_theme(rest),
         "extract-cover-colors" => cmd_extract_cover_colors(rest),
         "resolve-audio-source" => helpers::run_resolve_audio_source_cli(rest),
+        "cava-config" => helpers::run_cava_config_cli(rest),
         "clipboard-store" => helpers::run_clipboard_store_cli(rest),
         "keyboard-lock-daemon" => cmd_keyboard_lock_daemon(rest),
         "dev-hot-reload" => cmd_dev_hot_reload(rest),
@@ -258,6 +259,7 @@ Usage:
   inir-accel claude-code-theme --terminal <file> --palette <file> --mode dark|light --out-dir <dir>
   inir-accel extract-cover-colors <image_path> [count] [output_path]
   inir-accel resolve-audio-source [--desktop-entry <id>] [--blocked-apps-json '<json>'] [--verified-source]
+  inir-accel cava-config OUTPUT FPS SENSITIVITY BARS STEREO DESKTOP_ENTRY BLOCKED_APPS_JSON
   inir-accel clipboard-store [--filter]
   inir-accel keyboard-lock-daemon [--once]
   inir-accel dev-hot-reload <shell_root> <shell_pid>
