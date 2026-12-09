@@ -959,7 +959,22 @@ pub fn run_cli(argv0: &str, args: &[String]) -> i32 {
         *slot = arg.clone();
     }
 
-    let my_colors_raw = read_string_json(&flags.colors);
+    let data = render_theme(&flags.scss, &flags.colors, &flags.terminal_json, &flags.template);
+    if let Err(e) = mkdir_all(&dir_of(&flags.output)) {
+        eprintln!("{e}");
+        return 1;
+    }
+    if let Err(e) = write_file(&flags.output, data.as_bytes()) {
+        eprintln!("{e}");
+        return 1;
+    }
+    println!("✓ Generated Zed theme");
+    0
+}
+
+/// Render the same theme for the standalone helper and the app-theme owner.
+pub(crate) fn render_theme(scss: &str, colors: &str, terminal: &str, template: &str) -> String {
+    let my_colors_raw = read_string_json(colors);
     let mut my_colors = sanitize_hex_map(&my_colors_raw);
     if my_colors.is_empty() {
         my_colors = [
@@ -981,16 +996,16 @@ pub fn run_cli(argv0: &str, args: &[String]) -> i32 {
         .collect();
     }
 
-    let scss_colors = gotheme::parse_scss(&flags.scss).unwrap_or_default();
+    let scss_colors = gotheme::parse_scss(scss).unwrap_or_default();
     let term_from_scss = parse_term_map(&scss_colors);
     let term_from_palette = parse_term_map(&my_colors_raw);
-    let term_from_json = parse_term_map(&read_string_json(&flags.terminal_json));
+    let term_from_json = parse_term_map(&read_string_json(terminal));
     let term_colors = gotheme::merge(&term_from_palette, &[&term_from_scss, &term_from_json]);
 
     let (mut dark_style, mut light_style, mode_dark, mode_light) = build_styles(&my_colors, &term_colors);
     let palettes = Palettes { dark: mode_dark, light: mode_light };
 
-    let mut alt = load_alt_styles(&flags.template, &palettes);
+    let mut alt = load_alt_styles(template, &palettes);
     let mut alt_dark = alt.remove("dark").unwrap_or_else(|| dark_style.clone());
     let mut alt_light = alt.remove("light").unwrap_or_else(|| light_style.clone());
 
@@ -1019,15 +1034,5 @@ pub fn run_cli(argv0: &str, args: &[String]) -> i32 {
         ),
     ]));
 
-    if let Err(e) = mkdir_all(&dir_of(&flags.output)) {
-        eprintln!("{e}");
-        return 1;
-    }
-    let data = marshal_indent(&theme_data, "", "  ") + "\n";
-    if let Err(e) = write_file(&flags.output, data.as_bytes()) {
-        eprintln!("{e}");
-        return 1;
-    }
-    println!("✓ Generated Zed theme");
-    0
+    marshal_indent(&theme_data, "", "  ") + "\n"
 }

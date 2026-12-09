@@ -29,7 +29,7 @@ fn readable(lines: &[&str], section: &str) -> bool {
 
 /// The file with `key=value` in `[section]`: the key's first line replaced, else added after the section's last line,
 /// else a new section at the end.
-fn set(text: &str, section: &str, key: &str, value: &str) -> String {
+pub(crate) fn set(text: &str, section: &str, key: &str, value: &str) -> String {
     let entry = format!("{key}={value}");
     let mut lines: Vec<String> = if text.is_empty() { Vec::new() } else { text.split('\n').map(str::to_string).collect() };
     let trailing = text.ends_with('\n');

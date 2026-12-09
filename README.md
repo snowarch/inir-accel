@@ -21,6 +21,8 @@ It sits next to the other pieces of iNiR and does not step on them:
   - `region.rs`, `findregions.rs`, `thumbgen.rs`: the screen fits and `--luma-grid` the widgets read (cached in
     `~/.cache/inir/region-sampling/`), image regions, freedesktop thumbnails in parallel.
   - `terminals.rs`, `vscode.rs`, `zed.rs`, `opencode.rs`, `system24.rs`, `claude_theme.rs`: the theme generators.
+  - `app_theming/`: the 16 built-in application targets, shared atomic writers, application detection and managed
+    settings. The dispatcher runs native targets directly and keeps third-party adapters in their existing path.
   - `innertube.rs`, `ytrate.rs`, `lyrics.rs`, `study.rs`, `voice.rs`, `aimodels.rs`, `discord_compress.rs`: YouTube
     Music, lyrics, study decks, voice search, AI model catalogs, Discord compression.
   - `sensors.rs`, `apps.rs`, `prewarm.rs`, `keybinds.rs`, `osk.rs`, `daemons.rs`, `sddm.rs`, `niriconfig/`: hwmon and GPU
@@ -71,6 +73,9 @@ scripts/activate-accelerators.sh uninstall   # puts the original python3 and Go 
 Shell colours match the original by default. Since version 33, shared iRiS application roles use the shell paper and readable resolved accent; version 34 checks the published RGB on the actual application planes. If you want the quiet greys (secondary text, outlines) to lean sandy with the
 Warmth slider, set `{"warmNeutrals": true}` in `~/.config/inir-accel/options.json` or `INIR_ACCEL_WARM_NEUTRALS=1`.
 More in [docs/COLOR_WARMTH.md](docs/COLOR_WARMTH.md).
+
+Native application targets, palette reuse, concurrent media caches and their compatibility contracts are documented
+in [docs/NATIVE_OPERATIONS.md](docs/NATIVE_OPERATIONS.md).
 
 ## Parity
 

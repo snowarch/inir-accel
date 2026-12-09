@@ -1,6 +1,6 @@
 //! Firefox-family system colour preferences. Preserve every user-owned line;
 //! only the explicitly delimited iNiR block belongs to this writer.
-use super::{Paths, atomic_write_checked, config, firefox_profiles, log};
+use super::{Paths, atomic_write_checked, config, firefox_profiles, lock_for, log};
 use serde_json::Value;
 use std::fs;
 use std::io;
@@ -151,6 +151,11 @@ fn merge(old: &str, replacement: &str, on: bool) -> io::Result<Option<String>> {
 }
 pub(super) fn run(p: &Paths) -> io::Result<()> {
     let cfg = config(&p.config_file)?;
+    run_with_config(p, &cfg)
+}
+
+pub(super) fn run_with_config(p: &Paths, cfg: &Value) -> io::Result<()> {
+    let _guard = lock_for(&p.generated.join(".firefox-theme.lock"), std::time::Duration::from_secs(15))?;
     let on = cfg
         .pointer("/appearance/wallpaperTheming/enableFirefox")
         .and_then(Value::as_bool)

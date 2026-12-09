@@ -110,7 +110,7 @@ fn collapse(text: &str) -> String {
     out
 }
 
-fn place(content: &str, kind: &str, block: &str) -> Option<String> {
+pub(crate) fn place(content: &str, kind: &str, block: &str) -> Option<String> {
     let out = match kind {
         // Last, so the variables win the cascade.
         "bridge" => {

@@ -3,10 +3,23 @@
 //! exception where the original raises. `test/parity.py terminals` runs both on generated inputs.
 
 use crate::material::py::{self, Json};
-use crate::pyrt::{self, as_str, exc, exists, makedirs, re, read_text, sub, write_text, R};
+use crate::pyrt::{self, as_str, exc, exists, makedirs, re, read_text, sub, R};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+fn write_text(path: &Path, text: &str) -> R<()> {
+    crate::app_theming::files::put(path, text.as_bytes()).map(|_| ())
+        .map_err(|e| pyrt::os_exc(&e, path))
+}
+
+fn append_text(path: &Path, text: &str) -> R<()> {
+    let old = crate::app_theming::files::read(path).map_err(|e| pyrt::os_exc(&e, path))?;
+    let mut bytes = old.clone().unwrap_or_default();
+    bytes.extend_from_slice(text.as_bytes());
+    crate::app_theming::files::write(path, &old, &bytes).map(|_| ())
+        .map_err(|e| pyrt::os_exc(&e, path))
+}
 
 const ALL: [&str; 12] = ["kitty", "alacritty", "foot", "wezterm", "ghostty", "konsole", "starship", "omp", "btop", "lazygit", "yazi", "fuzzel"];
 
@@ -183,7 +196,7 @@ fn bare(c: &Dict, k: &str, d: &str) -> String {
     pyrt::slice(&c.s(k, d), 1, None)
 }
 
-fn kitty(c: &Dict, out: &str, home: &str) -> R<()> {
+fn kitty(c: &Dict, out: &str, home: &str, reload: bool) -> R<()> {
     let g = |k: &str, d: &str| hexes(c, k, d);
     let inactive_fg = if contrast_hex(&st(&g("term7", "#A89984")), c.get("tabInactiveBg").unwrap())? >= 4.5 { g("term7", "#A89984") } else { g("term15", "#EBDBB2") };
     let config = format!(
@@ -209,12 +222,17 @@ foreground              {}\nbackground              {}\nselection_foreground    
     makedirs(Path::new(&dir))?;
     let theme_conf = py::join(&dir, "theme.conf");
     write_text(Path::new(&theme_conf), &config)?;
+    if std::fs::read_link(out).ok().as_deref() != Some(Path::new("theme.conf")) {
+        if !reload && Path::new(out).symlink_metadata().is_ok() {
+            return Err(exc("OSError", "refusing to replace a personal Kitty theme link"));
+        }
     let tmp = PathBuf::from(format!("{out}.{}.tmp", std::process::id()));
     if tmp.symlink_metadata().is_ok() {
         std::fs::remove_file(&tmp).map_err(|e| pyrt::os_exc(&e, &tmp))?;
     }
     std::os::unix::fs::symlink("theme.conf", &tmp).map_err(|e| pyrt::os_exc(&e, &tmp))?;
     std::fs::rename(&tmp, out).map_err(|e| pyrt::os_exc(&e, &tmp))?;
+    }
     let conf = PathBuf::from(format!("{home}/.config/kitty/kitty.conf"));
     if ensure_line_in_file(&conf, "include current-theme.conf", Some(r"include\s+current-theme\.conf"), false)? {
         println!("✓ Generated Kitty config and auto-integrated");
@@ -222,7 +240,7 @@ foreground              {}\nbackground              {}\nselection_foreground    
         println!("✓ Generated Kitty config (already integrated)");
     }
     // subprocess.run(..., timeout=2) inside a try: a missing pkill or a timeout prints nothing
-    if let Ok(mut child) = Command::new("pkill").args(["--signal", "SIGUSR1", "-x", "kitty"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    if reload && let Ok(mut child) = Command::new("pkill").args(["--signal", "SIGUSR1", "-x", "kitty"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         let start = Instant::now();
         loop {
             match child.try_wait() {
@@ -608,7 +626,7 @@ bright_blue = '{}'\nbright_magenta = '{}'\nbright_cyan = '{}'\nbright_white = '{
             println!("  → Updated ii palette in starship.toml");
         }
     } else {
-        pyrt::append_text(&conf, &format!("\n{config}"))?;
+        append_text(&conf, &format!("\n{config}"))?;
         println!("  → Appended ii palette to starship.toml");
     }
     Ok(())
@@ -660,7 +678,7 @@ theme[process_start]=\"{primary_dim}\"\ntheme[process_mid]=\"{primary_dim}\"\nth
                 println!("✓ Generated btop theme (already using ii-auto)");
             }
         } else {
-            pyrt::append_text(&conf, &format!("\n{new_line}\n"))?;
+            append_text(&conf, &format!("\n{new_line}\n"))?;
             println!("✓ Generated btop theme and added to btop.conf");
         }
     } else {
@@ -760,7 +778,7 @@ fn lazygit(c: &Dict, out: &str, home: &str) -> R<()> {
     if exists(&config_path) {
         let content = read_text(&config_path)?;
         if re(r"(?m)^\s*theme:").is_match(&content) {
-            let new_content = sub(&re(r"(    theme:\n(?:      .*\n)*(?:        .*\n)*)"), &format!("{theme_yaml}\n"), &content, 1)?;
+            let new_content = sub(&re(r"(    theme:\n(?:      .*\n)*(?:        .*\n)*)"), &theme_yaml, &content, 1)?;
             if new_content != content {
                 write_text(&config_path, &new_content)?;
                 println!("✓ Generated lazygit theme and updated config.yml");
@@ -772,7 +790,7 @@ fn lazygit(c: &Dict, out: &str, home: &str) -> R<()> {
             write_text(&config_path, &new_content)?;
             println!("✓ Generated lazygit theme and added to gui section");
         } else {
-            pyrt::append_text(&config_path, &format!("\ngui:\n{theme_yaml}\n"))?;
+            append_text(&config_path, &format!("\ngui:\n{theme_yaml}\n"))?;
             println!("✓ Generated lazygit theme and appended gui section");
         }
     } else {
@@ -902,7 +920,7 @@ rules = [
                 println!("✓ Generated yazi flavor and added use directive");
             }
         } else {
-            pyrt::append_text(&theme, &format!("\n[flavor]\n{flavor}\n"))?;
+            append_text(&theme, &format!("\n[flavor]\n{flavor}\n"))?;
             println!("✓ Generated yazi flavor and added [flavor] section");
         }
     } else {
@@ -1010,7 +1028,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-fn run(a: &Args) -> R<()> {
+fn run(a: &Args, reload: bool) -> R<()> {
     let colors = load_generator_colors(&a.scss, &a.colors, &a.terminal_json)?;
     let home = py::expanduser("~");
     let terminals: Vec<String> = match &a.terminals {
@@ -1019,7 +1037,7 @@ fn run(a: &Args) -> R<()> {
     };
     let on = |t: &str| terminals.iter().any(|x| x == t);
     if on("kitty") {
-        kitty(&colors, &format!("{home}/.config/kitty/current-theme.conf"), &home)?;
+        kitty(&colors, &format!("{home}/.config/kitty/current-theme.conf"), &home, reload)?;
     }
     if on("alacritty") {
         alacritty(&colors, &format!("{home}/.config/alacritty/colors.toml"), &home)?;
@@ -1080,9 +1098,14 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match run(&a) {
+    match run(&a, true) {
         Ok(()) => 0,
         Err(e) if e.ty == "SystemExit" => e.msg.parse().unwrap_or(1),
         Err(e) => pyrt::die(e),
     }
+}
+
+pub(crate) fn apply_native(scss: &str, colors: &str, terminal: &str, selected: &[String]) -> std::io::Result<()> {
+    let args = Args { scss: scss.into(), colors: colors.into(), terminal_json: terminal.into(), terminals: Some(selected.to_vec()) };
+    run(&args, false).map_err(|e| std::io::Error::other(format!("{}: {}", e.ty, e.msg)))
 }

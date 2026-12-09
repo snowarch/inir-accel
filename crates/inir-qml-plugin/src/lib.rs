@@ -326,7 +326,7 @@ impl qobject::InirNative {
     }
 
     fn scan_plugins_json(&self) -> QString {
-        let json = apps::scan_plugins_json();
+        let json = apps::scan_plugins_json(None);
         QString::from(json.as_str())
     }
 

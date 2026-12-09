@@ -21,20 +21,22 @@ pub fn run_cli(args: &[String]) -> i32 {
     let terminal = read_string_map_json(&terminal_path).unwrap_or_default();
     let colors = merge(&scss, &[&palette, &terminal]);
 
-    let theme = generate(&colors);
+    let data = render(&colors);
     if let Err(e) = fs::create_dir_all(&output_dir) {
         eprintln!("mkdir {output_dir}: {}", go_err(&e));
         return 1;
     }
     let output_path = Path::new(&output_dir).join("inir.json");
-    let mut data = marshal_indent(&theme, "", "  ");
-    data.push('\n');
     if let Err(e) = fs::write(&output_path, data) {
         eprintln!("open {}: {}", output_path.display(), go_err(&e));
         return 1;
     }
     println!("[opencode] Theme generated: {}", output_path.display());
     0
+}
+
+pub(crate) fn render(colors: &Colors) -> String {
+    format!("{}\n", marshal_indent(&generate(colors), "", "  "))
 }
 
 fn generate(colors: &Colors) -> J {

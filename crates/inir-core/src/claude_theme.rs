@@ -290,30 +290,34 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(Args { terminal: terminal.unwrap(), palette: palette.unwrap(), mode, out_dir: out_dir.unwrap(), print })
 }
 
-fn run(a: &Args) -> R<()> {
-    let term = pyrt::json_load(Path::new(&a.terminal))?;
-    let palette = pyrt::json_load(Path::new(&a.palette))?;
-    let light = a.mode == "light";
+pub(crate) fn render_themes(terminal: &Path, palette: &Path, mode: &str) -> R<[(&'static str, String); 4]> {
+    let term = pyrt::json_load(terminal)?;
+    let palette = pyrt::json_load(palette)?;
+    let light = mode == "light";
     let files = [
-        ("inir.json", dynamic("iNiR", false, &term, &palette, &a.mode)?),
-        ("inir-soft.json", dynamic("iNiR Soft", true, &term, &palette, &a.mode)?),
+        ("inir.json", dynamic("iNiR", false, &term, &palette, mode)?),
+        ("inir-soft.json", dynamic("iNiR Soft", true, &term, &palette, mode)?),
         ("inir-monokai.json", if light { monokai("iNiR Monokai", &paper_backgrounds(&paper(), &term)?, "light") } else { monokai("iNiR Monokai", &vivid(), "dark") }),
         ("inir-monokai-soft.json", if light { monokai("iNiR Monokai Soft", &paper_backgrounds(&paper_soft(), &term)?, "light") } else { monokai("iNiR Monokai Soft", &monokai_soft(), "dark") }),
     ];
+    Ok(files.map(|(name, theme)| (name, format!("{}\n", py::json_dump(&theme)))))
+}
+
+fn run(a: &Args) -> R<()> {
+    let files = render_themes(Path::new(&a.terminal), Path::new(&a.palette), &a.mode)?;
     let out = Path::new(&a.out_dir);
     let mut changed = vec![];
-    for (name, theme) in &files {
-        let text = format!("{}\n", py::json_dump(theme));
+    for (name, text) in &files {
         if a.print {
             println!("{name} {text}");
             continue;
         }
         pyrt::makedirs(out)?;
         let path = out.join(name);
-        if pyrt::exists(&path) && pyrt::read_text(&path)? == text {
+        if pyrt::exists(&path) && pyrt::read_text(&path)? == *text {
             continue;
         }
-        pyrt::write_text(&path, &text)?;
+        pyrt::write_text(&path, text)?;
         changed.push(*name);
     }
     if changed.is_empty() {

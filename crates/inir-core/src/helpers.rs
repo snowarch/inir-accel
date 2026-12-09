@@ -21,7 +21,7 @@ use std::time::Duration;
 // 1. Cava Album Cover Color Extractor (`extract_cover_colors.py`)
 // ---------------------------------------------------------------------------
 
-fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+pub(crate) fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     let rf = r as f64 / 255.0;
     let gf = g as f64 / 255.0;
     let bf = b as f64 / 255.0;
@@ -46,7 +46,7 @@ fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     (h, s, v)
 }
 
-fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (u8, u8, u8) {
+pub(crate) fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (u8, u8, u8) {
     if s <= 0.0 {
         let c = (v * 255.0) as u8;
         return (c, c, c);
@@ -91,6 +91,14 @@ pub fn run_extract_cover_colors_cli(args: &[String]) -> Result<(), String> {
     let default_out = format!("{state_dir}/quickshell/user/generated/cover-colors.json");
     let output_path = args.get(2).map(String::as_str).unwrap_or(&default_out);
 
+    let chosen = extract_cover_colors(image_path, count)?;
+    let json_str = serde_json::to_string(&chosen).map_err(|e| e.to_string())?;
+    crate::app_theming::files::put(Path::new(output_path), json_str.as_bytes()).map_err(|e| e.to_string())?;
+    println!("{json_str}");
+    Ok(())
+}
+
+pub(crate) fn extract_cover_colors(image_path: &str, count: usize) -> Result<Vec<String>, String> {
     if !Path::new(image_path).is_file() {
         return Err(format!("Image not found: {image_path}"));
     }
@@ -125,7 +133,7 @@ pub fn run_extract_cover_colors_cli(args: &[String]) -> Result<(), String> {
             )
         })
         .collect();
-    sorted_buckets.sort_by(|a, b| b.0.cmp(&a.0));
+    sorted_buckets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut chosen: Vec<String> = Vec::new();
     for (min_b, max_b) in [(20.0, 240.0), (10.0, 250.0), (0.0, 255.0)] {
@@ -155,13 +163,7 @@ pub fn run_extract_cover_colors_cli(args: &[String]) -> Result<(), String> {
         return Err("Not enough distinct colors found".to_string());
     }
 
-    let json_str = serde_json::to_string(&chosen).unwrap_or_else(|_| "[]".to_string());
-    if let Some(parent) = Path::new(output_path).parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    fs::write(output_path, &json_str).map_err(|e| e.to_string())?;
-    println!("{json_str}");
-    Ok(())
+    Ok(chosen)
 }
 
 // ---------------------------------------------------------------------------
@@ -717,7 +719,7 @@ pub fn run_resolve_audio_source_cli(args: &[String]) -> i32 {
 
 // The resolver and Cava config publisher use the same backend observation.
 // Never re-query the server merely to choose the input method.
-fn resolve_audio_source(desktop_entry: &str, blocked_json: &str) -> Option<(bool, String)> {
+pub(crate) fn resolve_audio_source(desktop_entry: &str, blocked_json: &str) -> Option<(bool, String)> {
     let blocked_apps: Vec<String> = serde_json::from_str::<Vec<String>>(blocked_json).ok()?
         .into_iter()
         .map(|v| v.trim().to_string())
@@ -1403,6 +1405,18 @@ pub fn check_ipc_socket_alive() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equally_frequent_cover_colors_have_a_stable_order() {
+        let path=std::env::temp_dir().join(format!("inir-cover-ties-{}.png",std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _=fs::remove_file(&self.0); } }
+        let _cleanup=Cleanup(path.clone());
+        image::RgbImage::from_fn(150,150,|x,_|image::Rgb(if x<75{[200,72,50]}else{[50,184,200]})).save(&path).unwrap();
+        for _ in 0..12 {
+            assert_eq!(extract_cover_colors(path.to_str().unwrap(),2).unwrap(),["#00c0d8","#d81f00"]);
+        }
+    }
 
     #[test]
     fn cava_config_preserves_backend_channels_and_rejects_invalid_source() {

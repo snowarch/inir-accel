@@ -87,7 +87,10 @@ fn main() {
         "switchwall-native" => material::switchwall::run_cli(rest),
         "applycolor-native" => inir_core::app_theming::run_cli(rest),
         "firefox-theme-native" => inir_core::app_theming::firefox_cli(rest),
+        "app-target-native" => inir_core::app_theming::app_target_cli(rest),
+        "editor-target-native" => inir_core::app_theming::editor_target_cli(rest),
         "video-still-native" => thumbgen::still_cli(rest),
+        "video-playback-native" => thumbgen::playback_cli(rest),
         "__wallpaper-upscale" => material::switchwall::upscale_cli(rest),
         "__material-probe" => material::probe(rest),
         "__region-probe" => region::probe(rest),
@@ -252,9 +255,15 @@ Usage:
   inir-accel material-colors [--path <img> | --color <hex>] [--mode dark|light] [--scheme <name>] ...
   inir-accel preset-publish CONFIG GENERATED REQUEST_JSON
   inir-accel material-publish GENERATED TEMPLATES FORCE_DARK [material-colors options]
+  inir-accel switchwall-native COLORS_ROOT [switchwall options]
+  inir-accel applycolor-native COLORS_ROOT [--force]
+  inir-accel app-target-native COLORS_ROOT TARGET [target options]
+  inir-accel app-target-native --capability [TARGET]
   inir-accel region [--luma-grid <cell> | --largest-region | --color-only] [--screen-width W] [--screen-height H] <img>
   inir-accel thumbgen-check <source> <output>...
   inir-accel thumbgen-one <source> <size> [--replace]
+  inir-accel video-still-native [--again] SOURCE OUTPUT
+  inir-accel video-playback-native [--check|--again] SOURCE OUTPUT MAX_HEIGHT [MAX_FPS] [glyph]
   inir-accel thumbgen -d <dir> [-s normal|large|x-large|xx-large] [-w <workers>] [-i] [-r] [--machine_progress]
   inir-accel terminals [--scss <file>] [--colors <file>] [--terminal-json <file>] [--terminals ...]
   inir-accel vscode-themegen [--colors <file>] [--terminal-json <file>] [--scss <file>] [--list-forks] [--strip]

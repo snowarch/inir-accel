@@ -177,14 +177,20 @@ fn read_iris(config: &Json, palette: Option<&[(&str, Json)]>, generated: &Path) 
 
 /// Sets `values` in theme.conf's [General] section, restoring the template when its structure is gone.
 fn update_theme_conf(conf: &Path, values: &[(&str, String)]) -> bool {
-    let Ok(before) = fs::read_to_string(conf) else {
+    let Ok(Some(original)) = crate::app_theming::files::read(conf) else {
         println!("[sddm-pixel] theme.conf not found: {}", conf.display());
         return false;
     };
+    let Ok(before) = String::from_utf8(original.clone()) else { return false; };
     let mut lines: Vec<String> = before.split('\n').map(String::from).collect();
     let has_general = lines.iter().any(|l| l.contains("[General]"));
     let has_background = lines.iter().any(|l| py::strip(l).starts_with("background="));
     if !has_general || !has_background {
+        let backup = conf.with_file_name(format!("theme.conf.corrupt-{}.bak", &crate::region::script::sha1_hex(&original)[..16]));
+        if let Err(e) = crate::app_theming::files::put(&backup, &original) {
+            eprintln!("sddm-sync: cannot preserve invalid theme.conf: {e}");
+            return false;
+        }
         println!("[sddm-pixel] theme.conf missing structural elements — restoring template");
         lines = TEMPLATE.split('\n').map(String::from).collect();
     }
@@ -211,8 +217,8 @@ fn update_theme_conf(conf: &Path, values: &[(&str, String)]) -> bool {
     if content == before {
         return true;
     }
-    match fs::write(conf, content) {
-        Ok(()) => true,
+    match crate::app_theming::files::write(conf, &Some(original), content.as_bytes()) {
+        Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             println!("[sddm-pixel] Permission denied writing {}.", conf.display());
             println!("[sddm-pixel] Re-run install-pixel-sddm.sh to fix ownership.");
@@ -448,7 +454,6 @@ fn read_wallpaper(config: &Json) -> Option<String> {
 
 pub fn run_cli(_args: &[String]) -> i32 {
     let theme = Path::new(THEME_DIR);
-    let assets = theme.join("assets");
     if !theme.is_dir() {
         println!("[sddm-pixel] Theme not installed at {THEME_DIR}. Run install-pixel-sddm.sh first.");
         return 0;
@@ -456,9 +461,32 @@ pub fn run_cli(_args: &[String]) -> i32 {
     let home = real_home();
     let generated = xdg("XDG_STATE_HOME", &home, ".local/state").join("quickshell/user/generated");
     // the shell's own config dir (Directories.shellConfig), a link to ~/.config/inir once that exists
-    let config = load(&xdg("XDG_CONFIG_HOME", &home, ".config").join("illogical-impulse/config.json")).filter(|c| matches!(c, Json::Obj(_))).unwrap_or(Json::Obj(vec![]));
+    let config_root = xdg("XDG_CONFIG_HOME", &home, ".config");
+    let path = [config_root.join("inir/config.json"), config_root.join("illogical-impulse/config.json")].into_iter().find(|p| p.is_file());
+    let config = match path {
+        Some(path) => match load(&path).filter(|c| matches!(c, Json::Obj(_))) {
+            Some(config) => config,
+            None => { eprintln!("sddm-sync: invalid shell config"); return 1; }
+        },
+        None => Json::Obj(vec![]),
+    };
+    if let Err(e) = fs::create_dir_all(&generated) { eprintln!("sddm-sync: {e}"); return 1; }
+    let Ok(_guard) = crate::app_theming::lock_for(&generated.join(".sddm-theme.lock"), Duration::from_secs(60)) else { return 1; };
+    sync(theme, &home, &generated, &config, &crate::prewarm::shell_dir())
+}
+
+pub(crate) fn apply_native(home: &Path, generated: &Path, config: &serde_json::Value, shell: &Path) -> std::io::Result<()> {
+    let theme = Path::new(THEME_DIR);
+    if !theme.is_dir() { return Ok(()); }
+    let _guard = crate::app_theming::lock_for(&generated.join(".sddm-theme.lock"), Duration::from_secs(60))?;
+    let config = py::json_loads(&serde_json::to_string(config)?).ok_or_else(|| std::io::Error::other("invalid SDDM config snapshot"))?;
+    if sync(theme,home,generated,&config,shell) == 0 { Ok(()) } else { Err(std::io::Error::other("SDDM theme sync failed")) }
+}
+
+fn sync(theme: &Path, home: &Path, generated: &Path, config: &Json, shell: &Path) -> i32 {
+    let assets = theme.join("assets");
     let colors = read_colors(&generated);
-    let appearance = read_appearance(&config, &crate::prewarm::shell_dir());
+    let appearance = read_appearance(config, shell);
     let mut values: Vec<(&str, Json)> = vec![("appearance", s(&appearance))];
     values.extend(colors.iter().flatten().cloned());
     let shape = dig(&config, &["lock", "materialShapeChars"]).is_some_and(Json::truthy);
@@ -477,7 +505,8 @@ pub fn run_cli(_args: &[String]) -> i32 {
     }
     values.push(("irisLift", if shown.is_file() { picture_lift(&shown) } else { Json::Int(0) }));
     let values: Vec<(&str, String)> = values.iter().map(|(k, v)| (*k, pyrt::str_of(v))).collect();
-    if update_theme_conf(&theme.join("theme.conf"), &values) {
+    let synced = update_theme_conf(&theme.join("theme.conf"), &values);
+    if synced {
         println!("[sddm-pixel] Synced ({appearance})");
     } else {
         println!("[sddm-pixel] Sync failed");
@@ -490,12 +519,43 @@ pub fn run_cli(_args: &[String]) -> i32 {
     if let Some(face) = faces.iter().find(|p| p.is_file()) {
         copy_asset(&assets, face, "user-face.png");
     }
-    0
+    if synced { 0 } else { 1 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_updates_preserve_options_and_report_failure() {
+        use std::os::unix::fs::{MetadataExt,PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("inir-sddm-native-{}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("theme.conf");
+        fs::write(&path,"# personal\n[General]\nbackground=assets/background.png\npersonal=keep\nprimaryColor=#111111\n").unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o600)).unwrap();
+        let values = [("primaryColor","#123456".to_string())];
+        assert!(update_theme_conf(&path,&values));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# personal") && text.contains("personal=keep"));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777,0o600);
+        let before = fs::metadata(&path).unwrap();
+        assert!(update_theme_conf(&path,&values));
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((before.ino(),before.mtime_nsec()),(after.ino(),after.mtime_nsec()));
+        fs::write(&path,"personal invalid config").unwrap();
+        assert!(update_theme_conf(&path,&values));
+        assert!(fs::read_dir(&dir).unwrap().filter_map(Result::ok).any(|e| e.path().extension().is_some_and(|s|s=="bak")&&fs::read(e.path()).unwrap()==b"personal invalid config"));
+        fs::remove_file(&path).unwrap();
+        let sentinel = dir.join("sentinel");fs::write(&sentinel,"personal").unwrap();
+        std::os::unix::fs::symlink(&sentinel,&path).unwrap();
+        assert!(!update_theme_conf(&path,&values));
+        assert_eq!(fs::read(&sentinel).unwrap(),b"personal");
+        assert_eq!(sync(&dir,&dir,&dir,&Json::Obj(vec![]),&dir),1);
+    }
 
     fn shell_with(family: &str, manifest: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("inir-sddm-look-{}-{family}", std::process::id()));

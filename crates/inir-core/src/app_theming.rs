@@ -1,6 +1,16 @@
 //! Application theme dispatcher. The same manifest contract serves built-in
 //! modules and Hub plugins; their individual writers remain independent.
 mod firefox;
+mod editor_targets;
+mod targets;
+mod terminal_target;
+mod media_targets;
+mod cava_target;
+mod compositor_targets;
+mod gtk_target;
+mod chrome_target;
+mod spicetify_target;
+pub(crate) mod files;
 use crate::region::script::sha1_hex;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -236,6 +246,7 @@ fn fingerprint(p: &Paths) -> io::Result<String> {
     if env::var_os("RIN_SOCKET").is_some_and(|v| !v.is_empty()) {
         rows.push("rin".into());
     }
+    targets::fingerprint(p, &mut rows)?;
     rows.sort();
     Ok(format!(
         "native-v1:{}",
@@ -243,14 +254,19 @@ fn fingerprint(p: &Paths) -> io::Result<String> {
     ))
 }
 fn lock(path: &Path) -> io::Result<File> {
+    lock_for(path, Duration::from_secs(120))
+}
+pub(crate) fn lock_for(path: &Path, timeout: Duration) -> io::Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let deadline = Instant::now() + Duration::from_secs(120);
+    if !f.metadata()?.is_file() { return Err(io::Error::other("nonregular theme lock")); }
+    let deadline = Instant::now() + timeout;
     loop {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(f);
@@ -279,6 +295,9 @@ fn atomic_write_checked(
     data: &[u8],
     verify: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    atomic_write_checked_links(path,data,verify,false)
+}
+fn atomic_write_checked_links(path: &Path, data: &[u8], verify: impl FnOnce() -> io::Result<()>, replace_link: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing parent"))?;
@@ -289,6 +308,7 @@ fn atomic_write_checked(
     let tmp = parent.join(format!(".theme-{}-{time}", std::process::id()));
     let mode = match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => m.permissions().mode() & 0o777,
+        Ok(m) if replace_link && m.file_type().is_symlink() => fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644),
         Ok(_) => return Err(io::Error::other("refusing nonregular theme output")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => 0o644,
         Err(e) => return Err(e),
@@ -299,7 +319,8 @@ fn atomic_write_checked(
         .mode(mode)
         .open(&tmp)?;
     let result = f
-        .write_all(data)
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .and_then(|_| f.write_all(data))
         .and_then(|_| verify())
         .and_then(|_| fs::rename(&tmp, path));
     if result.is_err() {
@@ -342,13 +363,9 @@ fn gtk_current(p: &Paths) -> bool {
         return false;
     }
     // Retain the existing public SHA-256 stamp format, including path names.
-    let Ok(digest) = Command::new("sha256sum").args(&css).output() else {
-        return false;
-    };
-    if !digest.status.success()
-        || fs::read(p.generated.join("gtk.outputs")).ok().as_deref() != Some(&digest.stdout)
-    {
-        return false;
+    if !gtk_target::current(p) {
+        let Ok(digest) = Command::new("sha256sum").args(&css).output() else { return false; };
+        if !digest.status.success() || fs::read(p.generated.join("gtk.outputs")).ok().as_deref() != Some(&digest.stdout) { return false; }
     }
     for version in ["gtk-3.0", "gtk-4.0"] {
         let Ok(settings) = fs::read_to_string(p.config.join(version).join("settings.ini")) else {
@@ -392,7 +409,11 @@ fn manifests(p: &Paths) -> Vec<PathBuf> {
         })
         .collect()
 }
-fn modules(p: &Paths, cfg: &Value) -> io::Result<(Vec<PathBuf>, bool)> {
+struct Module {
+    path: PathBuf,
+    native: Option<targets::Target>,
+}
+fn modules(p: &Paths, cfg: &Value) -> io::Result<(Vec<Module>, bool)> {
     let manifests = manifests(p);
     if manifests.is_empty() {
         let modules: Vec<_> = entries(&p.colors.join("modules"))
@@ -401,6 +422,7 @@ fn modules(p: &Paths, cfg: &Value) -> io::Result<(Vec<PathBuf>, bool)> {
                 p.extension().is_some_and(|e| e == "sh")
                     && fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
             })
+            .map(|path| Module { path, native: None })
             .collect();
         if modules.is_empty() {
             return Err(io::Error::other("no theming modules"));
@@ -411,7 +433,7 @@ fn modules(p: &Paths, cfg: &Value) -> io::Result<(Vec<PathBuf>, bool)> {
     let mut seen = BTreeSet::new();
     let mut invalid = false;
     for path in manifests {
-        let resolve = || -> io::Result<Option<PathBuf>> {
+        let resolve = || -> io::Result<Option<Module>> {
             let manifest: Value = serde_json::from_slice(&fs::read(&path)?)?;
             if manifest["configKey"]
                 .as_str()
@@ -434,15 +456,16 @@ fn modules(p: &Paths, cfg: &Value) -> io::Result<(Vec<PathBuf>, bool)> {
             if !module.is_file() {
                 return Err(io::Error::other(format!("missing module {module:?}")));
             }
-            Ok(Some(module))
+            let native = targets::declared(p, &path, &module, &manifest);
+            Ok(Some(Module { path: module, native }))
         };
         match resolve() {
-            Ok(Some(module)) => match fs::canonicalize(&module) {
+            Ok(Some(module)) => match fs::canonicalize(&module.path) {
                 Ok(identity) if seen.insert(identity.clone()) => selected.push(module),
                 Ok(_) => {}
                 Err(e) => {
                     invalid = true;
-                    log(p, &format!("module {module:?}: {e}"));
+                    log(p, &format!("module {:?}: {e}", module.path));
                 }
             },
             Ok(None) => {}
@@ -455,7 +478,16 @@ fn modules(p: &Paths, cfg: &Value) -> io::Result<(Vec<PathBuf>, bool)> {
     Ok((selected, invalid))
 }
 
-fn run_module(p: &Paths, module: &Path) -> bool {
+fn run_module(p: &Paths, module: &Module, cfg: &Value) -> bool {
+    if let Some(target) = module.native {
+        return match target.run(p, cfg) {
+            Ok(()) => true,
+            Err(e) => {
+                log(p, &format!("{}: {e}", target.id()));
+                false
+            }
+        };
+    }
     let mut cmd = if command_path("ionice").is_some() {
         let mut cmd = Command::new("ionice");
         cmd.args(["-c", "3", "nice", "-n", "10", "bash"]);
@@ -465,7 +497,7 @@ fn run_module(p: &Paths, module: &Path) -> bool {
         cmd.args(["-n", "10", "bash"]);
         cmd
     };
-    cmd.arg(module)
+    cmd.arg(&module.path)
         .env("INIR_COLOR_RUNTIME", p.colors.join("lib/module-runtime.sh"))
         .status()
         .is_ok_and(|s| s.success())
@@ -479,7 +511,11 @@ fn run(p: &Paths, force: bool) -> io::Result<()> {
     if !force && fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == before) {
         if enabled(&cfg, "appearance.wallpaperTheming.enableAppsAndShell") && !gtk_current(p) {
             log(p, "repairing GTK outputs; other targets left alone");
-            if !Command::new("bash")
+            let manifest = p.colors.join("targets/gtk-kde.json");
+            let native = config(&manifest).is_ok_and(|m| targets::declared(p,&manifest,&p.colors.join("modules/20-gtk-kde.sh"),&m).is_some());
+            if native {
+                gtk_target::run(p,&cfg,&["--repair-gtk".into()])?;
+            } else if !Command::new("bash")
                 .arg(p.colors.join("apply-gtk-theme.sh"))
                 .arg("--repair-gtk")
                 .status()?
@@ -523,16 +559,16 @@ fn run(p: &Paths, force: bool) -> io::Result<()> {
                 .map(|v| v.get() / 2)
                 .unwrap_or(2)
         })
-        .clamp(2, 4);
+        .clamp(1, 4);
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
         for _ in 0..workers.min(modules.len()) {
             scope.spawn(|| {
                 while let Some(module) = modules.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if !run_module(p, module) {
+                    if !run_module(p, module, &cfg) {
                         failed.store(true, Ordering::Relaxed);
-                        log(p, &format!("module failed: {module:?}"));
+                        log(p, &format!("module failed: {:?}", module.path));
                     }
                 }
             });
@@ -543,6 +579,9 @@ fn run(p: &Paths, force: bool) -> io::Result<()> {
     }
     // Record only a generation that has completed. If a new input arrived
     // during execution, the queued dispatcher sees it and reapplies.
+    if fingerprint(p)? != before {
+        return Err(io::Error::other("theme inputs changed during application; retry"));
+    }
     atomic_write(&stamp, format!("{before}\n").as_bytes())
 }
 pub fn run_cli(args: &[String]) -> i32 {
@@ -589,4 +628,42 @@ pub fn firefox_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+pub fn editor_target_cli(args: &[String]) -> i32 {
+    if args == ["--capability"] {
+        println!("editor-target-native-v1");
+        return 0;
+    }
+    let [root, name, extra @ ..] = args else { return 2 };
+    let Some(target) = targets::Target::parse(name) else { return 2 };
+    if !extra.is_empty() && !["umbriel","gtk-kde","spicetify"].contains(&name.as_str()) { return 2; }
+    match Paths::new(PathBuf::from(root)).and_then(|p| {
+        fs::create_dir_all(&p.generated)?;
+        let cfg = config(&p.config_file)?;
+        match name.as_str() {
+            "umbriel" if extra.len() <= 1 => compositor_targets::umbriel(&p,&cfg,extra.first().map(String::as_str)),
+            "gtk-kde" => gtk_target::run(&p,&cfg,extra),
+            "spicetify" => spicetify_target::run(&p,&cfg,extra),
+            _ if extra.is_empty() => target.run(&p,&cfg),
+            _ => Err(io::Error::other("invalid app target arguments")),
+        }
+    }) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{}: {e}", target.id());
+            1
+        }
+    }
+}
+
+pub fn app_target_cli(args: &[String]) -> i32 {
+    if args.first().is_some_and(|s| s == "--capability") {
+        if args.len() == 1 || (args.len() == 2 && targets::Target::parse(&args[1]).is_some()) {
+            println!("app-target-native-v1");
+            return 0;
+        }
+        return 2;
+    }
+    editor_target_cli(args)
 }

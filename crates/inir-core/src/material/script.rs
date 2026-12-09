@@ -1038,7 +1038,9 @@ pub(super) fn generate_to_stage(
     args.meta_output = output("theme-meta.json");
     args.scss_output = output("material_colors.scss");
     args.render_templates = (!templates.is_empty()).then(|| templates.to_owned());
-    let code = run_args(*args, ctx);
+    let handoff = read_handoff(&args);
+    let seed = match prepare_image(&args, ctx) { Ok(seed) => seed, Err(Raise) => return 1 };
+    let code = run_prepared(*args, seed.as_ref(), handoff, ctx);
     if code != 0 || !force_dark {
         return code;
     }
@@ -1054,42 +1056,71 @@ pub(super) fn generate_to_stage(
     terminal.render_templates = None;
     terminal.terminal_output = output("terminal.json");
     terminal.scss_output = output("material_colors.scss");
-    run_args(terminal, ctx)
+    run_prepared(terminal, seed.as_ref(), None, ctx)
 }
 
 fn run_args(args: Args, ctx: &Context) -> i32 {
+    let handoff = read_handoff(&args);
+    let seed = match prepare_image(&args, ctx) { Ok(seed) => seed, Err(Raise) => return 1 };
+    run_prepared(args, seed.as_ref(), handoff, ctx)
+}
+
+fn read_handoff(args: &Args) -> Option<Json> {
+    args.washi_roles.as_deref().and_then(|p| read_text(p).ok()?.ok()).and_then(|text| py::json_loads(&text))
+}
+
+struct ImageSeed {
+    seed: u32,
+    auto_scheme: Option<String>,
+    neutral: bool,
+}
+
+fn prepare_image(args: &Args, ctx: &Context) -> Result<Option<ImageSeed>, Raise> {
     // --debug's colour table was the original's alone: the run prints its usual output.
     let image = match &args.path {
         Some(p) => match pixels::open(p) {
             pixels::Load::Ok(im) => Some(im),
             pixels::Load::Io(e) => {
-                os_error(&e, p);
-                return 1;
+                return Err(os_error(&e, p));
             }
             pixels::Load::Unidentified => {
                 eprintln!("PIL.UnidentifiedImageError: cannot identify image file {}", py_repr_str(p));
-                return 1;
+                return Err(Raise);
             }
         },
         None => None,
     };
+    let Some(mut im) = image else { return Ok(None); };
+    if let (true, Some(site)) = (im.warns_palette_transparency, &ctx.site_packages) {
+        eprint!("{site}/PIL/Image.py:1136: UserWarning: Palette images with Transparency expressed in bytes should be converted to RGBA images\n  warnings.warn(\n");
+    }
+    let (nw, nh) = pixels::optimal_size(im.width, im.height, args.size);
+    if nw < im.width || nh < im.height { im = pixels::resize(&im, nw, nh); }
+    let auto_scheme = (args.scheme == "auto").then(|| pixels::auto_scheme(&im).to_string());
+    let px: Vec<[u8; 3]> = im.data.chunks_exact(im.channels).map(|p| [p[0], p[1], p[2]]).collect();
+    let colours = quantize::quantize_celebi(&px, 128);
+    let seed = quantize::score_first(&colours);
+    if let Some(cache) = &args.cache { write_file(cache, &rgb_hex(seed))?; }
+    Ok(Some(ImageSeed { seed, auto_scheme, neutral: Hct::from_int(seed).chroma < 20.0 }))
+}
+
+fn run_prepared(args: Args, seed: Option<&ImageSeed>, handoff: Option<Json>, ctx: &Context) -> i32 {
     // Without a source the original only ran when an accent seed defined the colour (a NameError otherwise).
-    if image.is_none() && args.color.is_none() && seed_flag(&args.accent_seed).is_none() {
+    if seed.is_none() && args.color.is_none() && seed_flag(&args.accent_seed).is_none() {
         eprintln!("{PROG}: error: no colour source: give --path, --color or --accent-seed");
         return 1;
     }
-    match flow(args, image, ctx) {
+    match flow(args, seed, handoff, ctx) {
         Ok(code) => code,
         Err(Raise) => 1,
     }
 }
 
-fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i32, Raise> {
+fn flow(mut args: Args, image: Option<&ImageSeed>, handoff: Option<Json>, ctx: &Context) -> Result<i32, Raise> {
     let darkmode = args.mode == "dark";
     let transparent = args.transparency == "transparent";
     // Read the role handoff once. A generation acknowledges these exact
     // bytes, not a later file that might land during wallpaper extraction.
-    let handoff = args.washi_roles.as_deref().and_then(|p| read_text(p).ok()?.ok()).and_then(|text| py::json_loads(&text));
     let generation = handoff.as_ref().and_then(|doc| match doc.get("generation") {
         Some(Json::Str(g)) if !g.is_empty() => Some(g.clone()),
         _ => None,
@@ -1099,30 +1130,13 @@ fn flow(mut args: Args, image: Option<pixels::Image>, ctx: &Context) -> Result<i
     let mut argb: Option<u32> = None;
     let mut hct: Option<Hct> = None;
 
-    if let Some(mut im) = image {
-        if let (true, Some(site)) = (im.warns_palette_transparency, &ctx.site_packages) {
-            eprint!(
-                "{site}/PIL/Image.py:1136: UserWarning: Palette images with Transparency expressed in bytes should be converted to RGBA images\n  warnings.warn(\n"
-            );
-        }
-        let (nw, nh) = pixels::optimal_size(im.width, im.height, args.size);
-        if nw < im.width || nh < im.height {
-            im = pixels::resize(&im, nw, nh);
-        }
-        if args.scheme == "auto" {
-            args.scheme = pixels::auto_scheme(&im).to_string();
-        }
-        let px: Vec<[u8; 3]> = im.data.chunks_exact(im.channels).map(|p| [p[0], p[1], p[2]]).collect();
-        let colours = quantize::quantize_celebi(&px, 128);
-        let seed = quantize::score_first(&colours);
-        if let Some(cache) = &args.cache {
-            write_file(cache, &rgb_hex(seed))?;
-        }
-        let h = Hct::from_int(seed);
-        if args.smart && h.chroma < 20.0 {
+    if let Some(image) = image {
+        if let Some(scheme) = &image.auto_scheme { args.scheme = scheme.clone(); }
+        let h = Hct::from_int(image.seed);
+        if args.smart && image.neutral {
             args.scheme = "scheme-neutral".into();
         }
-        argb = Some(seed);
+        argb = Some(image.seed);
         hct = Some(h);
     } else if let Some(color) = &args.color {
         let a = hex_to_argb(color)?;

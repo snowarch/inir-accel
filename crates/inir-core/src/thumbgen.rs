@@ -245,6 +245,11 @@ pub(crate) fn video_still(source: &Path, out: &Path, force: bool) -> io::Result<
     }
     let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
+    let _guard = cache_lock(out)?;
+    let stamp = source_stamp(source)?;
+    if !force && still_current(out, &stamp) {
+        return Ok(());
+    }
     let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let stage = parent.join(format!(".still-{}-{tick}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&stage)?;
@@ -252,21 +257,23 @@ pub(crate) fn video_still(source: &Path, out: &Path, force: bool) -> io::Result<
     let record = stage.join("record");
     let result = (|| {
         let frame = |thumbnail: bool| {
-            let mut cmd = Command::new("timeout");
-            cmd.args(["-k", "2", "20", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
             if thumbnail { cmd.args(["-ss", "1"]); }
             cmd.arg("-i").arg(source);
             if thumbnail { cmd.args(["-vf", "thumbnail=n=30"]); }
             cmd.args(["-frames:v", "1", "-update", "1", "-q:v", "2"]).arg(&tmp);
-            cmd.status().is_ok_and(|s| s.success())
+            run_media_command(&mut cmd, std::time::Duration::from_secs(20)).is_ok_and(|s| s.success())
                 && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
         };
         let made = if is_video(source) {
             frame(true)
         } else {
-            Command::new("timeout").args(["-k", "2", "20", "magick"])
+            let mut cmd = Command::new("magick");
+            cmd
                 .arg(format!("{}[0]", source.display())).args(["-quality", "95"]).arg(&tmp)
-                .output().is_ok_and(|s| s.status.success())
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            run_media_command(&mut cmd, std::time::Duration::from_secs(20)).is_ok_and(|s| s.success())
                 && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
         };
         if !made {
@@ -292,6 +299,251 @@ pub(crate) fn video_still(source: &Path, out: &Path, force: bool) -> io::Result<
     let _ = fs::remove_file(&record);
     let _ = fs::remove_dir(&stage);
     result
+}
+
+fn cache_lock(path: &Path) -> io::Result<fs::File> {
+    cache_lock_timeout(path, std::time::Duration::from_secs(60))
+}
+
+fn cache_lock_timeout(path: &Path, timeout: std::time::Duration) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(PathBuf::from(name))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("nonregular media cache lock"));
+    }
+    let start = Instant::now();
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { return Ok(file); }
+        let error = io::Error::last_os_error();
+        if !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { return Err(error); }
+        if start.elapsed() > timeout {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "media cache lock"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub(crate) fn run_media_command(command: &mut Command, timeout: std::time::Duration) -> io::Result<std::process::ExitStatus> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    command.process_group(0);
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as i32;
+    let pidfd = (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if start.elapsed() < timeout => {
+                if let Some(fd) = &pidfd {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    let ms = remaining.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+                    let mut event = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    let ready = unsafe { libc::poll(&mut event, 1, ms) };
+                    if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                        let error = io::Error::last_os_error();
+                        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+                        let _ = child.wait();
+                        return Err(error);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            result => {
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+                let _ = child.wait();
+                return Err(result.err().unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "media decoder timed out")));
+            }
+        }
+    }
+}
+
+fn output_identity(path: &Path) -> io::Result<String> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_file() && !m.file_type().is_symlink() { return Err(io::Error::other("nonregular media output")); }
+    Ok(format!("{}:{}:{}:{}:{:09}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+fn playback_current(path: &Path, stamp: &SourceStamp, recipe: &str) -> bool {
+    use std::io::Read;
+    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) { return false; }
+    let Ok(identity) = output_identity(path) else { return false; };
+    let Ok(file) = fs::File::open(format!("{}.inir-cache", path.display())) else { return false; };
+    let mut text = String::new();
+    file.take(1024).read_to_string(&mut text).is_ok()
+        && text.trim_end() == format!("{recipe}\n{}\n{identity}", stamp.identity())
+}
+
+fn playback_prune(dir: &Path, current: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut records: Vec<_> = fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".mp4.inir-cache")
+            && !e.file_name().to_string_lossy().contains(".tmp."))
+        .filter_map(|e| {
+            let record = e.path();
+            let output = PathBuf::from(std::ffi::OsStr::from_bytes(record.as_os_str().as_bytes().strip_suffix(b".inir-cache")?));
+            let meta = fs::symlink_metadata(&record).ok()?;
+            if !meta.is_file() || meta.len() > 1024 { return None; }
+            let bytes = crate::app_theming::files::read(&record).ok()??;
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let lines: Vec<_> = text.lines().collect();
+            if lines.len() != 3 || !(lines[0].starts_with("playback-v1:") || lines[0].starts_with("playback-glyph-v1:"))
+                || output_identity(&output).ok().as_deref() != Some(lines[2]) { return None; }
+            Some((meta.modified().ok()?,record,output,bytes))
+        }).collect();
+    records.sort_by(|a,b| b.cmp(a));
+    for (time,record,output,bytes) in records.into_iter().skip(12) {
+        if output == current { continue; }
+        let Ok(guard) = cache_lock_timeout(&output, std::time::Duration::ZERO) else { continue; };
+        if fs::symlink_metadata(&record).and_then(|m| m.modified()).ok() == Some(time)
+            && crate::app_theming::files::read(&record).ok().flatten().as_deref() == Some(bytes.as_slice()) {
+            let _ = fs::remove_file(&output);
+            let _ = fs::remove_file(&record);
+        }
+        drop(guard);
+    }
+}
+
+fn playback(args: &[String]) -> Result<(), (i32, String)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let (check, force, args) = match args.first().map(String::as_str) {
+        Some("--check") => (true,false,&args[1..]),
+        Some("--again") => (false,true,&args[1..]),
+        _ => (false,false,args),
+    };
+    if !(3..=5).contains(&args.len()) { return Err((2,"invalid playback arguments".into())); }
+    let parse = |s: &str| s.parse::<u32>().ok().filter(|n| n.to_string() == s);
+    let requested_height = parse(&args[2]).filter(|n| *n > 0).ok_or((2,"invalid playback height".into()))?;
+    let fps = args.get(3).map(|s| parse(s)).unwrap_or(Some(0)).ok_or((2,"invalid playback frame rate".into()))?;
+    let glyph = match args.get(4).map(String::as_str).unwrap_or("") {
+        "" => false, "glyph" => true, _ => return Err((2,"invalid playback profile".into())),
+    };
+    if args[1].is_empty() { return Err((2,"missing playback output".into())); }
+    let cwd = std::env::current_dir().map_err(|e| (2,e.to_string()))?;
+    let source = cwd.join(&args[0]);
+    let output = cwd.join(&args[1]);
+    let recipe = format!("{}:{requested_height}:{fps}", if glyph { "playback-glyph-v1" } else { "playback-v1" });
+    let stamp = source_stamp(&source).map_err(|e| (2,e.to_string()))?;
+    let distinct = |stamp: &SourceStamp| -> Result<(), (i32, String)> {
+        if let Ok(out) = fs::symlink_metadata(&output) {
+            let own = fs::symlink_metadata(&source).map_err(|e| (2,e.to_string()))?;
+            if (out.dev() == own.dev() && out.ino() == own.ino())
+                || (out.is_file() && out.dev() == stamp.device && out.ino() == stamp.inode) {
+                return Err((2,"playback output would replace its source".into()));
+            }
+        }
+        Ok(())
+    };
+    distinct(&stamp)?;
+    let touch = || {
+        if let Ok(file) = fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(format!("{}.inir-cache", output.display())) {
+            if file.metadata().is_ok_and(|m| m.is_file()) { let _ = file.set_modified(SystemTime::now()); }
+        }
+    };
+    let parent = output.parent().unwrap();
+    if check && !parent.is_dir() { return Err((1,String::new())); }
+    fs::create_dir_all(parent).map_err(|e| (5,e.to_string()))?;
+    let _guard = cache_lock_timeout(&output, Duration::from_secs(1805)).map_err(|e| (5,e.to_string()))?;
+    let stamp = source_stamp(&source).map_err(|e| (2,e.to_string()))?;
+    distinct(&stamp)?;
+    if !force && playback_current(&output, &stamp, &recipe) { touch(); return Ok(()); }
+    if check { return Err((1,String::new())); }
+    let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let stage = parent.join(format!(".playback-{}-{tick}", std::process::id()));
+    fs::create_dir(&stage).map_err(|e| (5,e.to_string()))?;
+    let temporary = stage.join("video.mp4");
+    let log = stage.join("decoder.log");
+    let result = (|| -> Result<(),(i32,String)> {
+        let probe_file = stage.join("probe");
+        let mut probe = Command::new("ffprobe");
+        probe.args(["-v","error","-select_streams","v:0","-show_entries","stream=width,height,avg_frame_rate","-of","csv=p=0"])
+            .arg(&source).stdin(Stdio::null()).stdout(fs::File::create(&probe_file).map_err(|e| (5,e.to_string()))?).stderr(Stdio::null());
+        let status = run_media_command(&mut probe, Duration::from_secs(30)).map_err(|e| (if e.kind() == io::ErrorKind::NotFound {3} else {4}, e.to_string()))?;
+        if !status.success() { return Err((4,"cannot probe playback source".into())); }
+        let probe = fs::read_to_string(probe_file).map_err(|e| (4,e.to_string()))?;
+        let fields: Vec<_> = probe.lines().next().unwrap_or("").split(',').collect();
+        let dimensions = fields.first().and_then(|v| v.parse::<u32>().ok()).zip(fields.get(1).and_then(|v| v.parse::<u32>().ok()))
+            .filter(|(w,h)| *w > 0 && *h > 0).ok_or((4,"invalid video dimensions".into()))?;
+        let (source_width, source_height) = dimensions;
+        let rate = fields.get(2).and_then(|s| s.split_once('/')).and_then(|(a,b)| a.parse::<u64>().ok().zip(b.parse::<u64>().ok())).filter(|(_,b)| *b > 0).unwrap_or((0,1));
+        let reduce_fps = fps > 0 && u128::from(rate.0) > u128::from(fps) * u128::from(rate.1);
+        if u64::from(source_height) <= u64::from(requested_height) * 115 / 100 && !reduce_fps {
+            std::os::unix::fs::symlink(&source, &temporary).map_err(|e| (5,e.to_string()))?;
+        } else {
+            let height = (source_height.min(requested_height) / 2 * 2).max(2);
+            let width = ((u64::from(source_width) * u64::from(height) / u64::from(source_height) + 1) / 2 * 2).max(2);
+            let qp = if glyph {24} else if height >= 720 {16} else {22};
+            let prefix = if reduce_fps { format!("fps={fps},") } else { String::new() };
+            let common = ["-map","0:v:0","-an","-sn","-dn","-fps_mode","passthrough","-g","60","-movflags","+faststart"];
+            let mut renderers: Vec<_> = fs::read_dir("/dev/dri").into_iter().flatten().filter_map(Result::ok)
+                .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"renderD")).map(|e| e.path()).collect();
+            renderers.sort();
+            let render = renderers.first().map(|p| p.to_string_lossy().into_owned());
+            let mut built = false;
+            for backend in 0..3 {
+                if backend < 2 && render.is_none() { continue; }
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-nostdin","-hide_banner","-loglevel","error","-y"]);
+                if backend == 0 {
+                    cmd.args(["-hwaccel","vaapi","-hwaccel_device",render.as_ref().unwrap(),"-hwaccel_output_format","vaapi"]);
+                } else if backend == 1 { cmd.args(["-vaapi_device",render.as_ref().unwrap()]); }
+                cmd.arg("-i").arg(&source);
+                let filter = match backend {
+                    0 => format!("{prefix}scale_vaapi=w={width}:h={height}:format=nv12"),
+                    1 => format!("{prefix}format=nv12,hwupload,scale_vaapi=w={width}:h={height}"),
+                    _ => format!("{prefix}scale={width}:{height}:flags=lanczos,format=yuv420p"),
+                };
+                cmd.args(["-vf",&filter]);
+                if backend < 2 { cmd.args(["-c:v","h264_vaapi","-qp",&qp.to_string()]); }
+                else { cmd.args(["-c:v","libx264","-preset","veryfast","-crf",&(qp+1).to_string()]); }
+                cmd.args(common).arg(&temporary).stdin(Stdio::null()).stdout(Stdio::null())
+                    .stderr(fs::File::create(&log).map_err(|e| (5,e.to_string()))?);
+                match run_media_command(&mut cmd, Duration::from_secs(1800)) {
+                    Ok(status) if status.success() => { built = true; break; }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Err((3,e.to_string())),
+                    _ => {}
+                }
+            }
+            if !built { return Err((5,fs::read_to_string(&log).unwrap_or_else(|_| "video transcode failed".into()))); }
+        }
+        if !fs::metadata(&temporary).is_ok_and(|m| m.len() > 0) || source_stamp(&source).map_err(|e| (5,e.to_string()))? != stamp {
+            return Err((5,"source changed during playback generation".into()));
+        }
+        let record = stage.join("record");
+        let identity = output_identity(&temporary).map_err(|e| (5,e.to_string()))?;
+        fs::write(&record, format!("{recipe}\n{}\n{identity}\n",stamp.identity())).map_err(|e| (5,e.to_string()))?;
+        distinct(&stamp)?;
+        fs::rename(&temporary, &output).map_err(|e| (5,e.to_string()))?;
+        fs::rename(&record, format!("{}.inir-cache",output.display())).map_err(|e| (5,e.to_string()))?;
+        playback_prune(parent, &output);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(stage);
+    result
+}
+
+pub fn playback_cli(args: &[String]) -> i32 {
+    if args == ["--capability"] { println!("video-playback-native-v1"); return 0; }
+    match playback(args) {
+        Ok(()) => 0,
+        Err((code,message)) => { if !message.is_empty() { eprintln!("video-playback: {message}"); } code }
+    }
 }
 
 pub fn still_cli(args: &[String]) -> i32 {
@@ -364,6 +616,9 @@ fn generate_thumbnail(fpath: &Path, thumb_path: &Path, px_size: u32, force: bool
     if let Some(parent) = thumb_path.parent() {
         if fs::create_dir_all(parent).is_err() { return false; }
     }
+    let Ok(_guard) = cache_lock(thumb_path) else { return false; };
+    let Ok(stamp) = source_stamp(fpath) else { return false; };
+    if !force && thumbnail_current(thumb_path, &uri, &stamp) { return false; }
     // Unique sibling, shared cache may be written by another process. Never
     // expose an incomplete PNG or destroy a previous image on decode failure.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -381,14 +636,18 @@ fn generate_thumbnail(fpath: &Path, thumb_path: &Path, px_size: u32, force: bool
         // ourselves, avoiding ImageMagick's interpolation of URI percent escapes.
         let arg_in = format!("{}[0]", fpath.display());
         let arg_sz = format!("{px_size}x{px_size}");
-        let video_ok = is_video(fpath) && Command::new("ffmpeg")
+        let mut video = Command::new("ffmpeg");
+        video
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(fpath)
             .args(["-vf", &format!("thumbnail=n=100,scale='min({px_size},iw)':'min({px_size},ih)':force_original_aspect_ratio=decrease"),
                 "-frames:v", "1", "-update", "1"])
-            .arg(&tmp_path).output().is_ok_and(|out| out.status.success());
-        if video_ok || Command::new("magick").args([&arg_in, "-resize", &arg_sz, &tmp_path.to_string_lossy()])
-            .output().is_ok_and(|out| out.status.success()) {
+            .arg(&tmp_path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let video_ok = is_video(fpath) && run_media_command(&mut video,std::time::Duration::from_secs(20)).is_ok_and(|s|s.success());
+        let mut fallback = Command::new("magick");
+        fallback.args([&arg_in, "-resize", &arg_sz, &tmp_path.to_string_lossy()])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        if video_ok || run_media_command(&mut fallback,std::time::Duration::from_secs(20)).is_ok_and(|s|s.success()) {
             if let Ok(image) = image::open(&tmp_path) {
                 made = save_tagged(&image, &tmp_path, &uri, &stamp).is_ok();
             }
@@ -445,7 +704,13 @@ pub fn one_cli(args: &[String]) -> i32 {
 }
 
 fn collect_files(dir_path: &Path, recursive: bool) -> Vec<PathBuf> {
+    collect_files_seen(dir_path, recursive, &mut std::collections::BTreeSet::new())
+}
+
+fn collect_files_seen(dir_path: &Path, recursive: bool, visited: &mut std::collections::BTreeSet<(u64, u64)>) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let Ok(metadata) = fs::metadata(dir_path) else { return out; };
+    if !visited.insert((metadata.dev(), metadata.ino())) { return out; }
     let Ok(rd) = fs::read_dir(dir_path) else {
         return out;
     };
@@ -454,7 +719,7 @@ fn collect_files(dir_path: &Path, recursive: bool) -> Vec<PathBuf> {
         if p.is_file() {
             out.push(p);
         } else if recursive && p.is_dir() {
-            out.extend(collect_files(&p, true));
+            out.extend(collect_files_seen(&p, true, visited));
         }
     }
     out
@@ -510,7 +775,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     };
 
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers.max(4))
+        .num_threads(workers)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -558,6 +823,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_commands_return_status_and_reap_on_timeout() {
+        let status = run_media_command(Command::new("sh").args(["-c", "exit 7"]), std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(status.code(), Some(7));
+        let error = run_media_command(Command::new("sleep").arg("2"), std::time::Duration::from_millis(20)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn test_md5_and_thumbnail_uri_parity() {

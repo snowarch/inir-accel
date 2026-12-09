@@ -499,7 +499,7 @@ fn unregister_extension(fork_key: &str) {
     let _ = rename(&tmp, &registry_path);
 }
 
-fn write_extension_manifest(ext_dir: &str) -> Result<(), String> {
+fn extension_manifest() -> String {
     let theme = |label: &str, ui: &str, file: &str| {
         crate::jmap! { "label" => label, "uiTheme" => ui, "path" => format!("./themes/{file}"), "_watch" => true }
     };
@@ -520,7 +520,11 @@ fn write_extension_manifest(ext_dir: &str) -> Result<(), String> {
     }
     let mut data = marshal_indent(&manifest, "", "  ");
     data.push('\n');
-    write_file(&join(&[ext_dir, "package.json"]), data.as_bytes())
+    data
+}
+
+fn write_extension_manifest(ext_dir: &str) -> Result<(), String> {
+    write_file(&join(&[ext_dir, "package.json"]), extension_manifest().as_bytes())
 }
 
 /// `themeIdentity`: the entry VS Code knows the palette by (its uiTheme sets the base).
@@ -539,8 +543,7 @@ fn manifest_has_light(pkg_path: &str) -> bool {
     }
 }
 
-fn write_theme_file(theme_path: &str, colors: &Colors, term_colors: &Colors) -> Result<(), String> {
-    mkdir_all(&dir_of(theme_path))?;
+fn render_theme(colors: &Colors, term_colors: &Colors) -> String {
     let theme_type = if is_dark_theme(colors) { "dark" } else { "light" };
     let (label, _) = theme_identity(colors);
     let strings = |m: BTreeMap<String, String>| J::Map(m.into_iter().map(|(k, v)| (k, J::Str(v))).collect());
@@ -554,7 +557,12 @@ fn write_theme_file(theme_path: &str, colors: &Colors, term_colors: &Colors) -> 
     theme.insert("semanticTokenColors".to_string(), strings(generate_semantic(colors, term_colors)));
     let mut data = marshal_indent(&J::Map(theme), "", "  ");
     data.push('\n');
-    // Atomic write: tmp + rename. VS Code's EventCoalescer turns DELETE+CREATE into UPDATED, so _watch reloads it.
+    data
+}
+
+fn write_theme_file(theme_path: &str, colors: &Colors, term_colors: &Colors) -> Result<(), String> {
+    mkdir_all(&dir_of(theme_path))?;
+    let data = render_theme(colors, term_colors);
     let tmp = format!("{theme_path}.tmp");
     write_file(&tmp, data.as_bytes())?;
     rename(&tmp, theme_path)
@@ -1422,6 +1430,134 @@ fn config_dir() -> String {
         Ok(x) if !x.is_empty() => x,
         _ => join(&[&home(), ".config"]),
     }
+}
+
+pub(crate) fn native_installed(config: &std::path::Path) -> bool {
+    FORKS.iter().any(|f| config.join(f.2).is_dir())
+}
+
+pub(crate) fn native_fingerprint(config: &std::path::Path, rows: &mut Vec<String>) {
+    for (key, _, name) in FORKS {
+        rows.push(format!("vscode:{key}:{}", config.join(name).is_dir()));
+    }
+}
+
+pub(crate) fn apply_native(
+    home: &std::path::Path,
+    config: &std::path::Path,
+    options: &serde_json::Value,
+    colors: &Colors,
+    terminal: &Colors,
+) -> std::io::Result<()> {
+    use crate::app_theming::files;
+    use serde_json::{Value, json};
+    use std::io;
+    let on = |key: &str, default| -> io::Result<bool> {
+        match options.pointer(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(v)) => Ok(*v),
+            _ => Err(io::Error::other(format!("invalid boolean {key}"))),
+        }
+    };
+    let enabled = on("/enableVSCode", true)?;
+    let mut forks = Vec::new();
+    for &(key, ext, name) in FORKS {
+        if !config.join(name).is_dir() { continue; }
+        let option = match key {
+            "code-oss" => "codeOss", "code-insiders" => "codeInsiders",
+            "windsurf-next" => "windsurfNext", "void" => "voidEditor", _ => key,
+        };
+        forks.push((key, ext, name, enabled && on(&format!("/vscodeEditors/{option}"), true)?));
+    }
+    if forks.is_empty() { return Ok(()); }
+    let (active_name, active_file) = theme_identity(colors);
+    let theme = render_theme(colors, terminal);
+    let manifest = extension_manifest();
+    let mut writes = BTreeMap::new();
+    let mut removals = BTreeMap::new();
+    let mut put = |path: std::path::PathBuf, bytes: Vec<u8>| -> io::Result<()> {
+        let old = files::read(&path)?;
+        writes.insert(path, (old, bytes));
+        Ok(())
+    };
+    for &(_, ext, name, apply) in &forks {
+        let path = config.join(name).join("User/settings.json");
+        let old = files::read(&path)?;
+        let mut text = old.clone().unwrap_or_else(|| b"{}\n".to_vec());
+        let settings = files::json_object(&text)?;
+        let current = settings.get("workbench.colorTheme").and_then(Value::as_str).unwrap_or("");
+        if apply {
+            if !current.is_empty() && current != THEME_NAME && current != THEME_NAME_LIGHT {
+                text = files::json_set(&text, PREV_THEME_KEY, Some(&json!(current)))?;
+            }
+            text = files::json_set(&text, "workbench.colorTheme", Some(&json!(active_name)))?;
+        } else {
+            if current == THEME_NAME || current == THEME_NAME_LIGHT {
+                let previous = settings.get(PREV_THEME_KEY).filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+                text = files::json_set(&text, "workbench.colorTheme", previous)?;
+            }
+            text = files::json_set(&text, PREV_THEME_KEY, None)?;
+        }
+        if old.as_deref() != Some(&text) && (apply || old.is_some()) {
+            put(path, text)?;
+        }
+        let ext_base = home.join(ext);
+        let ext_dir = ext_base.join(THEME_EXTENSION_ID);
+        let registry_path = ext_base.join("extensions.json");
+        let registry_old = files::read(&registry_path)?;
+        let mut entries: Vec<Value> = match &registry_old {
+            Some(bytes) => serde_json::from_slice(bytes)?,
+            None => Vec::new(),
+        };
+        let id = format!("inir.{THEME_EXTENSION_ID}");
+        let keep = forks.iter().any(|f| f.1 == ext && f.3);
+        if keep {
+            if !entries.iter().any(|e| e["identifier"]["id"] == id) {
+                entries.push(json!({"identifier":{"id":id},"version":"1.0.0",
+                    "relativeLocation":THEME_EXTENSION_ID,
+                    "location":{"$mid":1,"path":ext_dir,"scheme":"file"}}));
+            }
+        } else {
+            entries.retain(|e| e["identifier"]["id"] != id);
+        }
+        if keep || registry_old.is_some() {
+            put(registry_path, serde_json::to_vec(&entries)?)?;
+        }
+        if apply {
+            let package = ext_dir.join("package.json");
+            if let Some(old) = files::read(&package)? {
+                let value = files::json_object(&old)?;
+                if value["name"] != THEME_EXTENSION_ID || value["publisher"] != "inir" {
+                    return Err(io::Error::other(format!("foreign editor extension {package:?}")));
+                }
+            }
+            put(package, manifest.as_bytes().to_vec())?;
+            let target = ext_dir.join("themes").join(active_file);
+            if let Some(old) = files::read(&target)? {
+                let value = files::json_object(&old)?;
+                if value["name"] != THEME_NAME && value["name"] != THEME_NAME_LIGHT {
+                    return Err(io::Error::other(format!("foreign editor theme {target:?}")));
+                }
+            }
+            put(target, theme.as_bytes().to_vec())?;
+        } else if !keep {
+            for file in ["package.json", "themes/inir-material-color-theme.json", "themes/inir-material-light-color-theme.json"] {
+                let path = ext_dir.join(file);
+                if let Some(bytes) = files::read(&path)? {
+                    let value = files::json_object(&bytes)?;
+                    if (file == "package.json" && value["name"] == THEME_EXTENSION_ID && value["publisher"] == "inir")
+                        || (file != "package.json" && (value["name"] == THEME_NAME || value["name"] == THEME_NAME_LIGHT)) {
+                        removals.insert(path, Some(bytes));
+                    }
+                }
+            }
+        }
+    }
+    for (path, (old, _)) in &writes { files::unchanged(path, old)?; }
+    for (path, old) in &removals { files::unchanged(path, old)?; }
+    for (path, (old, bytes)) in writes { files::write(&path, &old, &bytes)?; }
+    for (path, old) in removals { files::remove(&path, &old)?; }
+    Ok(())
 }
 
 #[cfg(test)]
