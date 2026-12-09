@@ -99,7 +99,6 @@ fn main() {
         "thumbgen" | "thumbnails" => cmd_thumbgen(rest),
         "thumbgen-check" => thumbgen::check_cli(rest),
         "thumbgen-one" => thumbgen::one_cli(rest),
-        "wallpaper-depth" => inir_core::wallpaper_depth::run_cli(rest),
         "terminals" | "generate-terminal-configs" => cmd_terminals(rest),
         "vscode-themegen" => vscode::run_cli(&args[0], rest),
         "zed-themegen" => zed::run_cli(&args[0], rest),
@@ -267,7 +266,6 @@ Usage:
   inir-accel thumbgen-one <source> <size> [--replace]
   inir-accel video-still-native [--again] SOURCE OUTPUT
   inir-accel video-playback-native [--check|--again] SOURCE OUTPUT MAX_HEIGHT [MAX_FPS] [glyph]
-  inir-accel wallpaper-depth SOURCE CACHE_DIR MODEL_PACK
   inir-accel thumbgen -d <dir> [-s normal|large|x-large|xx-large] [-w <workers>] [-i] [-r] [--machine_progress]
   inir-accel terminals [--scss <file>] [--colors <file>] [--terminal-json <file>] [--terminals ...]
   inir-accel vscode-themegen [--colors <file>] [--terminal-json <file>] [--scss <file>] [--list-forks] [--strip]

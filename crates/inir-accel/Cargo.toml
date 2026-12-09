@@ -9,7 +9,7 @@ name = "inir-accel"
 path = "src/main.rs"
 
 [dependencies]
-inir-core = { path = "../inir-core", features = ["wallpaper-depth"] }
+inir-core = { path = "../inir-core" }
 serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true

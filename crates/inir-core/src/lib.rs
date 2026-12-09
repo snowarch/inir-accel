@@ -43,8 +43,6 @@ pub mod thumbgen;
 pub mod voice;
 pub mod vscode;
 pub mod wallpaper_folders;
-#[cfg(feature = "wallpaper-depth")]
-pub mod wallpaper_depth;
 pub mod washi;
 pub mod ytrate;
 pub mod zed;
