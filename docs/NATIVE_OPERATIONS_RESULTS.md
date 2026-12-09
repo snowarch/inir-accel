@@ -120,10 +120,31 @@ the existing coordinator/role regressions.
 
 ### Integration still outside this candidate
 
-- The QML batch-thumbnail failure/fallback contract is described precisely in `NATIVE_OPERATIONS.md`; its implementation
-  belongs to the shell session.
+- The original candidate required the shell-side thumbnail failure boundary. Base 065378076 and DevKit 31927be
+  subsequently integrated and verified it with current and older runtime/accel fixtures: native failure is not replayed
+  through Magick, completed thumbnails are preserved, and queued work continues.
 - Live application screenshots, a real SDDM login, privilege provisioning, initial network downloads and hardware-specific
   encoding need integration validation separate from private fixtures. SDDM's existing first-frame/asset cache is retained;
   it is not part of the new shared wallpaper/playback cache work.
-- No publication, pin change or global activation was performed. The candidate and raw logs remain in
+- The original candidate was not activated during its build session. Local activation followed, without publication or
+  pin changes. The candidate and raw logs remain in
   `/run/media/snowf2/8682c2e6-e9d6-4886-925e-b3acbe35dd74/offload/inir-local-runtime/accel-native.3nr1xbq3/`.
+
+## Follow-up: native font reconciliation (9fb5af2)
+
+The desktop font writer reuses the shared theme lock and native application writers. Seven alternating warm runs in a
+private fixture (real CLI bundled-font provider, stub GSettings/KConfig/fontconfig commands) give a median of 58.394 ms
+for the previous adapter and 34.256 ms for the native path (41.3% less elapsed time). The three unchanged settings files
+are no longer rewritten, and their bytes match. This is a scoped reconciliation measurement, not a shell frame-rate or
+desktop startup claim.
+
+Rust workspace tests: 59 passed, one previously ignored. The optimized workspace build passes. DevKit 73ffe88 verifies
+native and older binary compatibility, exact output, unchanged inode/mtime, modes, personal settings, symlink refusal,
+native failure propagation and retry after a deliberately corrupt Pear configuration. An isolated real GSettings keyfile
+and KConfig test covers desktop settings publication, including a font name containing an apostrophe.
+
+The locally activated optimized binary (SHA-256
+`2b28799dc830b0ecf2e41891546f39401c6f048ca63f5972cc4362004ade319f`) reports all sixteen application capabilities and
+native font synchronization. Prior local Accel b74c115 remains available for rollback. Scoped Doctor checks pass;
+the owner's configuration, public pins and running shell PID were unchanged by activation. No physical application UI
+or new published release is claimed.

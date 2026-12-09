@@ -115,13 +115,13 @@ the bounded polling fallback. Warm playback checks
 retain the legacy last-use touch on the receipt; they do not rewrite the video. No frame-rate claim follows from these
 background-operation timings.
 
-### Dependency for the shell session
+### Shell integration
 
 No QML change is required to consume the new playback or application implementations: the existing script entry points
-probe them. `Wallpapers.qml::thumbgenProc.onExited` still starts a complete Magick fallback batch for every nonzero exit.
-After `THUMB_PROTOCOL 1` has identified a native batch, an execution failure should finish/report that failed batch, preserve
-existing thumbnails and allow the queued batch to proceed, rather than starting a second writer. Fallback belongs to an
-absent/incompatible backend. This QML change belongs to the shell session and is deliberately outside this patch.
+probe them. Base 065378076 also distinguishes a native thumbnail batch that announced `THUMB_PROTOCOL 1` from an
+unavailable or older backend. An operational failure reports that batch, preserves completed thumbnails and lets the
+queued batch proceed without starting a second writer. DevKit 31927be exercises this boundary, including older-runtime
+fallback, with the real wallpaper service.
 
 The `Inir.Native` singleton keeps its synchronous API. The current base wallpaper service uses background `Process`
 requests for these expensive operations; future direct callers must not run its image/colour invokables on the GUI thread.
