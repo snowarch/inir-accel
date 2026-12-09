@@ -190,7 +190,7 @@ fn is_video(path: &Path) -> bool {
 // Validate the source identity, not the thumbnail's creation time. An older
 // file moved over the original is just as much a change as a newer one.
 #[derive(Debug, PartialEq, Eq)]
-struct SourceStamp {
+pub(crate) struct SourceStamp {
     mtime: i64,
     nanos: i64,
     ctime: i64,
@@ -199,7 +199,7 @@ struct SourceStamp {
     inode: u64,
     device: u64,
 }
-fn source_stamp(path: &Path) -> io::Result<SourceStamp> {
+pub(crate) fn source_stamp(path: &Path) -> io::Result<SourceStamp> {
     let m = fs::metadata(path)?;
     if !m.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -210,7 +210,7 @@ fn source_stamp(path: &Path) -> io::Result<SourceStamp> {
     })
 }
 impl SourceStamp {
-    fn identity(&self) -> String {
+    pub(crate) fn identity(&self) -> String {
         format!("{}:{}:{}:{}:{}:{:09}:{:09}", self.device, self.inode, self.size,
             self.mtime, self.ctime, self.nanos, self.cnanos)
     }
@@ -301,7 +301,7 @@ pub(crate) fn video_still(source: &Path, out: &Path, force: bool) -> io::Result<
     result
 }
 
-fn cache_lock(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn cache_lock(path: &Path) -> io::Result<fs::File> {
     cache_lock_timeout(path, std::time::Duration::from_secs(60))
 }
 
