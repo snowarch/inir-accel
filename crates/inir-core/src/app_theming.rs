@@ -10,6 +10,7 @@ mod compositor_targets;
 mod gtk_target;
 mod chrome_target;
 mod spicetify_target;
+mod system_fonts;
 pub(crate) mod files;
 use crate::region::script::sha1_hex;
 use serde_json::Value;
@@ -666,4 +667,8 @@ pub fn app_target_cli(args: &[String]) -> i32 {
         return 2;
     }
     editor_target_cli(args)
+}
+
+pub fn system_fonts_cli(args: &[String]) -> i32 {
+    system_fonts::run_cli(args)
 }

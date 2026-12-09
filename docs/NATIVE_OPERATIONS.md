@@ -64,6 +64,14 @@ Reload operations occur only after a relevant output changes. Terminal reload an
 snapshot per target invocation. Direct process signals and CDP operations restrict candidates to the current UID and HOME;
 an unreadable process identity is skipped. Spotify assets already patched by Spicetify are updated without another apply.
 
+`sync-system-fonts-native COLORS_ROOT MAIN_FONT MONO_FONT SIZE` owns desktop font reconciliation under the same
+`app-theme.lock` as the GTK/Qt writer. It reuses the CLI's native bundled-font integration, keeps the GTK and XSettings
+files untouched when their bytes already match, and uses GSettings and KConfig's own tools for those settings.
+Changed GTK font settings refresh the existing Steam, Pear and Spicetify writers directly. An interrupted or failed
+refresh remains pending for the next font sync; a repeat does not rewrite the generated theme. The compatibility adapter
+selects Bash only when `sync-system-fonts-native --capability` is absent or explicitly disabled. A native failure is final
+for that invocation. Existing nonregular settings files and personal symlinks are preserved rather than replaced.
+
 Chromium system policy-directory preparation still uses the existing privilege adapter when required. Steam's initial
 theme download, Spotify's initial text-theme download and LiMusic's bridge compiler remain their existing external tools.
 These are dependency/provisioning operations, not alternative colour generators.

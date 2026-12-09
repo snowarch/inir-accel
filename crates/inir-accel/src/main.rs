@@ -88,6 +88,7 @@ fn main() {
         "applycolor-native" => inir_core::app_theming::run_cli(rest),
         "firefox-theme-native" => inir_core::app_theming::firefox_cli(rest),
         "app-target-native" => inir_core::app_theming::app_target_cli(rest),
+        "sync-system-fonts-native" => inir_core::app_theming::system_fonts_cli(rest),
         "editor-target-native" => inir_core::app_theming::editor_target_cli(rest),
         "video-still-native" => thumbgen::still_cli(rest),
         "video-playback-native" => thumbgen::playback_cli(rest),
@@ -259,6 +260,7 @@ Usage:
   inir-accel applycolor-native COLORS_ROOT [--force]
   inir-accel app-target-native COLORS_ROOT TARGET [target options]
   inir-accel app-target-native --capability [TARGET]
+  inir-accel sync-system-fonts-native COLORS_ROOT MAIN_FONT MONO_FONT SIZE
   inir-accel region [--luma-grid <cell> | --largest-region | --color-only] [--screen-width W] [--screen-height H] <img>
   inir-accel thumbgen-check <source> <output>...
   inir-accel thumbgen-one <source> <size> [--replace]
