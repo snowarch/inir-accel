@@ -137,6 +137,16 @@ fn main() {
             println!("{}", devices::usb_snapshot());
             0
         }
+        "camera-snapshot" => match devices::camera_snapshot(Path::new("/dev"), Path::new("/proc")) {
+            Ok(snapshot) => {
+                println!("{snapshot}");
+                0
+            }
+            Err(error) => {
+                eprintln!("camera-snapshot: {error}");
+                1
+            }
+        },
         "game-performance-monitor" => gameperf::run_cli(rest),
         "ipc-probe" => cmd_ipc_probe(),
         "detect-sensors" | "sensors" => cmd_detect_sensors(rest),
@@ -284,6 +294,7 @@ Usage:
   inir-accel hyprland-keybinds [--path <keybinds.conf>]
   inir-accel osk-layout-labels \"<layout description>\"
   inir-accel usb-snapshot
+  inir-accel camera-snapshot
   inir-accel lyrics <title> <artist> [album] [duration] [request id]
   inir-accel study-decks list|download <id> [--no-open]
   inir-accel compress-discord --input <video> [--output <mp4>] [--target-mb N] [--quiet] [--json] ...

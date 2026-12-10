@@ -5,11 +5,71 @@
 use crate::pyrt;
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
 const ROOT: &str = "/sys/bus/usb/devices";
+
+// Direct V4L2 clients do not appear in PipeWire's link model. Only scan proc
+// while a video device exists, and never open a camera to discover its owner.
+pub fn camera_snapshot(dev: &Path, proc: &Path) -> std::io::Result<Value> {
+    let cameras: BTreeSet<_> = fs::read_dir(dev)?
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| {
+            name.strip_prefix("video").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }))
+        .map(|entry| entry.path())
+        .collect();
+    let mut apps = BTreeSet::new();
+    if !cameras.is_empty() {
+        for pid in fs::read_dir(proc)?.flatten() {
+            if !pid.file_name().to_str().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            let path = pid.path();
+            let Ok(fds) = fs::read_dir(path.join("fd")) else { continue };
+            if fds.flatten().any(|fd| fs::read_link(fd.path()).is_ok_and(|target| cameras.contains(&target))) {
+                let name = read(&path, "comm");
+                if !name.is_empty() && !matches!(name.as_str(), "pipewire" | "wireplumber") {
+                    apps.insert(name);
+                }
+            }
+        }
+    }
+    Ok(json!({"hasCamera": !cameras.is_empty(), "apps": apps}))
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn camera_presence_and_direct_clients_follow_device_lifetime() {
+        let root = std::env::temp_dir().join(format!("inir-camera-{}", std::process::id()));
+        let dev = root.join("dev");
+        let proc = root.join("proc");
+        fs::create_dir_all(&dev).unwrap();
+        // No device means no proc scan, even if the proc root is unavailable.
+        assert_eq!(camera_snapshot(&dev, &proc).unwrap(), json!({"hasCamera": false, "apps": []}));
+        fs::write(dev.join("video0"), "").unwrap();
+        fs::write(dev.join("video-other"), "").unwrap();
+        for (pid, name, device) in [("1", "camera-app", "video0"), ("2", "camera-app", "video0"),
+            ("3", "pipewire", "video0"), ("4", "wireplumber", "video0"), ("5", "unrelated", "video-other"),
+            ("6", "retired", "video1"), ("not-a-pid", "invalid", "video0")] {
+            let dir = proc.join(pid);
+            fs::create_dir_all(dir.join("fd")).unwrap();
+            fs::write(dir.join("comm"), name).unwrap();
+            symlink(dev.join(device), dir.join("fd/3")).unwrap();
+        }
+        assert_eq!(camera_snapshot(&dev, &proc).unwrap(), json!({"hasCamera": true, "apps": ["camera-app"]}));
+        fs::remove_file(dev.join("video0")).unwrap();
+        assert_eq!(camera_snapshot(&dev, &proc).unwrap(), json!({"hasCamera": false, "apps": []}));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
 static GENERIC: LazyLock<Regex> = LazyLock::new(|| pyrt::re(r"(?i)^(usb|gaming|wireless|2\.4g|generic|hid)\b|receiver|device|composite"));
 static JUNK: LazyLock<Regex> =
     LazyLock::new(|| pyrt::re(r"(?i)demo|^uac\d*\b|^usb(\s*(device|audio|composite device))?$|^[0-9a-f]{4}$"));
