@@ -52,7 +52,12 @@ fn bundled_fonts(p: &Paths) -> io::Result<()> {
             }
         }
     }
-    checked(&mut Command::new(p.colors.join("link-bundled-fonts.sh")))
+    let fallback = if p.native_payload() {
+        payload.join("scripts/lib/link-bundled-fonts.sh")
+    } else {
+        p.colors.join("link-bundled-fonts.sh")
+    };
+    checked(&mut Command::new(fallback))
 }
 
 fn replace_lines(text: &str, prefix: &str, value: &str, gtk: bool) -> String {

@@ -983,7 +983,11 @@ fn run(paths: &Paths, mut o: Options) -> io::Result<()> {
         "--termscheme".into(),
         paths
             .root
-            .join("scripts/colors/terminal/scheme-base.json")
+            .join(if paths.root.join("defaults/colors").is_dir() {
+                "defaults/colors/terminal/scheme-base.json"
+            } else {
+                "scripts/colors/terminal/scheme-base.json"
+            })
             .to_string_lossy()
             .into_owned(),
         "--blend_bg_fg".into(),

@@ -83,6 +83,61 @@ fn writable(path: &Path) -> bool {
     path.is_dir() && std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) == 0 })
 }
 
+// Preserve the one-time, explicit privilege request used by the old browser
+// adapter. Only the built-in managed policy directories can be provisioned.
+fn prepare_policy_dirs(p: &Paths, roots: Vec<&PathBuf>) -> io::Result<()> {
+    use std::io::IsTerminal;
+    use std::process::Stdio;
+    let missing: Vec<_> = roots.into_iter().filter(|path| !writable(path)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if missing.iter().any(|path| !matches!(path.to_str(),
+        Some("/etc/opt/chrome/policies/managed" | "/etc/chromium/policies/managed" | "/etc/brave/policies/managed"))) {
+        return Err(io::Error::other("unexpected Chromium policy directory"));
+    }
+    let names = missing.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join(" ");
+    let declined = p.generated.join("chrome-policy.declined");
+    if fs::read_to_string(&declined).is_ok_and(|value| value.trim_end() == names) {
+        return Ok(());
+    }
+    let sudo = command_path("sudo");
+    let cached = sudo.as_ref().is_some_and(|bin| {
+        Command::new(bin).args(["-n", "true"]).stdin(Stdio::null())
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+    });
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let mut command = if let Some(bin) = sudo.filter(|_| terminal || cached) {
+        let mut command = Command::new(bin);
+        if !terminal { command.arg("-n"); }
+        Some(command)
+    } else if env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        command_path("pkexec").map(Command::new)
+    } else {
+        None
+    };
+    // The permission contract is unchanged from the existing setup. The
+    // fixed command receives only allowlisted paths as separate arguments.
+    let success = command.as_mut().is_some_and(|command| {
+        command.args(["sh", "-c", "for d; do mkdir -p \"$d\" && chmod a+rw \"$d\" || exit 1; done", "sh"])
+            .args(&missing).status().is_ok_and(|status| status.success())
+    });
+    let old = files::read(&declined)?;
+    if success {
+        files::remove(&declined, &old)?;
+    } else {
+        files::write(&declined, &old, format!("{names}\n").as_bytes())?;
+        log(p, &format!("Chromium policy provisioning remains unavailable: {names}"));
+        if let Some(notify) = command_path("notify-send") {
+            let _ = Command::new(notify)
+                .args(["Chrome Theme", "Browser colours need writable policy folders. Use inir theme apply chrome to retry after preparing them.", "-a", "Chrome Theme"])
+                .status();
+        }
+    }
+    Ok(())
+}
+
 fn prepare_preferences(data: &Path, scheme: i32) -> io::Result<Option<(PathBuf, Option<Vec<u8>>, Vec<u8>)>> {
     if fs::symlink_metadata(data.join("SingletonLock")).is_ok_and(|m| m.file_type().is_symlink()) {
         return Ok(None);
@@ -150,16 +205,7 @@ pub(super) fn run(p: &Paths, cfg: &Value) -> io::Result<()> {
         .map(|(p, _)| p)
         .filter(|p| p.starts_with("/etc") && seen.insert((*p).clone()))
         .collect();
-    if roots.iter().any(|dir| !writable(dir)) {
-        let status = Command::new("bash")
-            .arg(p.colors.join("modules/40-chrome.sh"))
-            .arg("--prepare-policy-dirs")
-            .args(roots)
-            .status()?;
-        if !status.success() {
-            log(p, "Chromium policy provisioning remains unavailable");
-        }
-    }
+    prepare_policy_dirs(p, roots)?;
     seen.clear();
     for (policy, _) in browsers {
         if !seen.insert(policy.clone()) {

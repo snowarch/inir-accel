@@ -42,7 +42,9 @@ struct Paths {
 }
 impl Paths {
     fn new(colors: PathBuf) -> io::Result<Self> {
-        if !colors.is_absolute() || !colors.join("applycolor.sh").is_file() {
+        if !colors.is_absolute()
+            || !(colors.join("targets").is_dir() || colors.join("applycolor.sh").is_file())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid colors payload",
@@ -65,6 +67,14 @@ impl Paths {
             config_file: crate::apps::shell_config_dir().join("config.json"),
             home,
         })
+    }
+
+    fn native_payload(&self) -> bool {
+        self.colors.parent().and_then(Path::file_name).is_some_and(|n| n == "defaults")
+    }
+
+    fn shell_root(&self) -> &Path {
+        self.colors.parent().and_then(Path::parent).expect("validated shell root")
     }
 }
 fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -220,6 +230,9 @@ fn fingerprint(p: &Paths) -> io::Result<String> {
     }
     content(&mut rows, &p.config_file)?;
     tree(&mut rows, &p.colors, false, &mut BTreeSet::new());
+    if p.native_payload() {
+        content(&mut rows, &p.shell_root().join("scripts/lib/color-module-runtime.sh"))?;
+    }
     for plugin in entries(&p.plugins) {
         let colors = plugin.join("colors");
         if colors.is_dir() {
@@ -414,6 +427,25 @@ struct Module {
     path: PathBuf,
     native: Option<targets::Target>,
 }
+fn resolve_manifest(p: &Paths, path: &Path, manifest: &Value) -> io::Result<Module> {
+    if let Some(target) = targets::declared(p, path, manifest) {
+        return Ok(Module { path: path.to_owned(), native: Some(target) });
+    }
+    let name = manifest["module"]
+        .as_str()
+        .filter(|name| {
+            !name.is_empty() && *name != "." && *name != ".." && !name.contains('/')
+        })
+        .ok_or_else(|| io::Error::other("invalid module name"))?;
+    let module = path.parent().and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("invalid manifest path"))?
+        .join("modules").join(name);
+    if !module.is_file() {
+        return Err(io::Error::other(format!("missing module {module:?}")));
+    }
+    Ok(Module { path: module, native: None })
+}
+
 fn modules(p: &Paths, cfg: &Value) -> io::Result<(Vec<Module>, bool)> {
     let manifests = manifests(p);
     if manifests.is_empty() {
@@ -442,23 +474,7 @@ fn modules(p: &Paths, cfg: &Value) -> io::Result<(Vec<Module>, bool)> {
             {
                 return Ok(None);
             }
-            let name = manifest["module"]
-                .as_str()
-                .filter(|name| {
-                    !name.is_empty() && *name != "." && *name != ".." && !name.contains('/')
-                })
-                .ok_or_else(|| io::Error::other("invalid module name"))?;
-            let module = path
-                .parent()
-                .and_then(Path::parent)
-                .unwrap()
-                .join("modules")
-                .join(name);
-            if !module.is_file() {
-                return Err(io::Error::other(format!("missing module {module:?}")));
-            }
-            let native = targets::declared(p, &path, &module, &manifest);
-            Ok(Some(Module { path: module, native }))
+            resolve_manifest(p, &path, &manifest).map(Some)
         };
         match resolve() {
             Ok(Some(module)) => match fs::canonicalize(&module.path) {
@@ -499,13 +515,32 @@ fn run_module(p: &Paths, module: &Module, cfg: &Value) -> bool {
         cmd
     };
     cmd.arg(&module.path)
-        .env("INIR_COLOR_RUNTIME", p.colors.join("lib/module-runtime.sh"))
+        .env("INIR_COLOR_RUNTIME", if p.native_payload() {
+            p.shell_root().join("scripts/lib/color-module-runtime.sh")
+        } else {
+            p.colors.join("lib/module-runtime.sh")
+        })
         .status()
         .is_ok_and(|s| s.success())
 }
-fn run(p: &Paths, force: bool) -> io::Result<()> {
+fn run(p: &Paths, force: bool, overlay: Option<&Value>) -> io::Result<()> {
     fs::create_dir_all(&p.generated)?;
     let _guard = lock(&p.generated.join("applycolor.lock"))?;
+    if let Some(overlay) = overlay {
+        // The overlay consists of flat palette roles. Serialize its publication
+        // with the palette generator, not with an intermediate jq temp file.
+        let _palette = lock_for(&p.generated.join("palette-generation.lock"), Duration::from_secs(30))?;
+        let path = p.generated.join("app-palette.json");
+        if let Some(old) = files::read(&path)? {
+            let mut palette = files::json_object(&old)?;
+            if let (Some(base), Some(roles)) = (palette.as_object_mut(), overlay.as_object()) {
+                base.extend(roles.clone());
+                let mut bytes = serde_json::to_vec_pretty(&palette)?;
+                bytes.push(b'\n');
+                files::write(&path, &Some(old), &bytes)?;
+            }
+        }
+    }
     let stamp = p.generated.join("applycolor.inputs");
     let before = fingerprint(p)?;
     let cfg = config(&p.config_file)?;
@@ -513,7 +548,7 @@ fn run(p: &Paths, force: bool) -> io::Result<()> {
         if enabled(&cfg, "appearance.wallpaperTheming.enableAppsAndShell") && !gtk_current(p) {
             log(p, "repairing GTK outputs; other targets left alone");
             let manifest = p.colors.join("targets/gtk-kde.json");
-            let native = config(&manifest).is_ok_and(|m| targets::declared(p,&manifest,&p.colors.join("modules/20-gtk-kde.sh"),&m).is_some());
+            let native = config(&manifest).is_ok_and(|m| targets::declared(p,&manifest,&m).is_some());
             if native {
                 gtk_target::run(p,&cfg,&["--repair-gtk".into()])?;
             } else if !Command::new("bash")
@@ -598,9 +633,24 @@ pub fn run_cli(args: &[String]) -> i32 {
             println!("{}", fingerprint(&p)?);
             return Ok(());
         }
-        let force = args.iter().any(|s| s == "--force")
-            || env::var("INIR_THEME_FORCE").is_ok_and(|s| s == "1");
-        run(&p, force)
+        let mut force = env::var("INIR_THEME_FORCE").is_ok_and(|s| s == "1");
+        let mut overlay = None;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--force" => force = true,
+                "--overlay" => {
+                    let value = args.next().ok_or_else(|| io::Error::other("missing overlay JSON"))?;
+                    let value: Value = serde_json::from_str(value)?;
+                    if !value.as_object().is_some_and(|roles| roles.values().all(Value::is_string)) {
+                        return Err(io::Error::other("overlay must contain string palette roles"));
+                    }
+                    overlay = Some(value);
+                }
+                _ => return Err(io::Error::other(format!("unknown applycolor argument {arg}"))),
+            }
+        }
+        run(&p, force, overlay.as_ref())
     });
     match result {
         Ok(()) => 0,
@@ -667,6 +717,62 @@ pub fn app_target_cli(args: &[String]) -> i32 {
         return 2;
     }
     editor_target_cli(args)
+}
+
+/// Explicit target application (including installed Hub targets). Unlike the
+/// automatic dispatcher, the requested writer owns its enable/disable policy.
+pub fn apply_targets_cli(args: &[String]) -> i32 {
+    if args == ["--capability"] {
+        println!("apply-targets-native-v1");
+        return 0;
+    }
+    let [root, ids @ ..] = args else { return 2 };
+    if ids.is_empty() || (ids.iter().any(|id| id == "all") && ids.len() != 1) {
+        return 2;
+    }
+    let result = Paths::new(PathBuf::from(root)).and_then(|p| {
+        fs::create_dir_all(&p.generated)?;
+        let _guard = lock(&p.generated.join("applycolor.lock"))?;
+        let cfg = config(&p.config_file)?;
+        let paths = manifests(&p);
+        let mut by_id = std::collections::BTreeMap::new();
+        for path in &paths {
+            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                by_id.entry(id).or_insert(path);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let ids: Vec<&str> = if ids == ["all"] {
+            by_id.keys().copied().collect()
+        } else {
+            ids.iter().map(String::as_str).collect()
+        };
+        let mut failed = false;
+        for id in ids {
+            if !seen.insert(id) { continue; }
+            let result = by_id.get(id).ok_or_else(|| io::Error::other(format!("unknown theming target: {id}")))
+                .and_then(|path| {
+                    let manifest = config(path)?;
+                    resolve_manifest(&p, path, &manifest)
+                });
+            match result {
+                Ok(module) if run_module(&p, &module, &cfg) => {},
+                Ok(_) => {
+                    eprintln!("theme target {id} failed");
+                    failed = true;
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    failed = true;
+                }
+            }
+        }
+        if failed { Err(io::Error::other("one or more theming targets failed")) } else { Ok(()) }
+    });
+    match result {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("apply-targets: {e}"); 1 }
+    }
 }
 
 pub fn system_fonts_cli(args: &[String]) -> i32 {

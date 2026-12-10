@@ -159,5 +159,5 @@ impl Default for MaterialGenConfig {
 }
 
 pub fn run_material_pipeline(_cfg: MaterialGenConfig) -> Result<String, String> {
-    Err("run scripts/colors/generate_colors_material.py (inir-accel answers it through the venv shim)".into())
+    Err("use inir-accel material-colors".into())
 }

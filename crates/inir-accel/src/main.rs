@@ -86,6 +86,7 @@ fn main() {
         "material-publish" => material::publication::material_cli(rest),
         "switchwall-native" => material::switchwall::run_cli(rest),
         "applycolor-native" => inir_core::app_theming::run_cli(rest),
+        "apply-targets-native" => inir_core::app_theming::apply_targets_cli(rest),
         "firefox-theme-native" => inir_core::app_theming::firefox_cli(rest),
         "app-target-native" => inir_core::app_theming::app_target_cli(rest),
         "sync-system-fonts-native" => inir_core::app_theming::system_fonts_cli(rest),
@@ -269,6 +270,7 @@ Usage:
   inir-accel material-publish GENERATED TEMPLATES FORCE_DARK [material-colors options]
   inir-accel switchwall-native COLORS_ROOT [switchwall options]
   inir-accel applycolor-native COLORS_ROOT [--force]
+  inir-accel apply-targets-native COLORS_ROOT TARGET...
   inir-accel app-target-native COLORS_ROOT TARGET [target options]
   inir-accel app-target-native --capability [TARGET]
   inir-accel sync-system-fonts-native COLORS_ROOT MAIN_FONT MONO_FONT SIZE

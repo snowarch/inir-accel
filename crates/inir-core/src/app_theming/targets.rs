@@ -152,15 +152,16 @@ impl Target {
     }
 }
 
-pub(super) fn declared(p: &Paths, path: &Path, module: &Path, manifest: &Value) -> Option<Target> {
-    if env::var_os("INIR_APP_TARGETS_LEGACY").is_some_and(|v| !v.is_empty()) {
+pub(super) fn declared(p: &Paths, path: &Path, manifest: &Value) -> Option<Target> {
+    if !p.native_payload() && env::var_os("INIR_APP_TARGETS_LEGACY").is_some_and(|v| !v.is_empty()) {
         return None;
     }
     let target = Target::parse(manifest["native"].as_str()?)?;
     (path == target.manifest(p)
         && manifest["id"].as_str() == Some(target.id())
-        && module == p.colors.join("modules").join(target.module())
-        && fs::symlink_metadata(module).is_ok_and(|m| m.is_file())
+        && (p.native_payload()
+            || (manifest["module"].as_str() == Some(target.module())
+                && fs::symlink_metadata(p.colors.join("modules").join(target.module())).is_ok_and(|m| m.is_file())))
         && fs::symlink_metadata(path).is_ok_and(|m| m.is_file()))
     .then_some(target)
 }
@@ -174,7 +175,7 @@ pub(super) fn fingerprint(p: &Paths, rows: &mut Vec<String>) -> io::Result<()> {
     let mut any = false;
     for target in Target::ALL {
         let path = target.manifest(p);
-        if config(&path).is_ok_and(|m| declared(p, &path, &p.colors.join("modules").join(target.module()), &m).is_some()) {
+        if config(&path).is_ok_and(|m| declared(p, &path, &m).is_some()) {
             rows.push(format!("app-target:{}:{}", target.id(), target.installed(p)));
             any = true;
         }
