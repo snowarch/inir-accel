@@ -305,7 +305,21 @@ fn cache_lock(path: &Path) -> io::Result<fs::File> {
     cache_lock_timeout(path, std::time::Duration::from_secs(60))
 }
 
+fn media_cancelled(cancel: Option<std::os::fd::RawFd>) -> bool {
+    let Some(fd) = cancel else { return false; };
+    let mut event = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut event, 1, 0) > 0 }
+}
+
+fn media_cancel_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "media request cancelled")
+}
+
 fn cache_lock_timeout(path: &Path, timeout: std::time::Duration) -> io::Result<fs::File> {
+    cache_lock_cancellable(path, timeout, None)
+}
+
+fn cache_lock_cancellable(path: &Path, timeout: std::time::Duration, cancel: Option<std::os::fd::RawFd>) -> io::Result<fs::File> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::time::{Duration, Instant};
@@ -318,6 +332,7 @@ fn cache_lock_timeout(path: &Path, timeout: std::time::Duration) -> io::Result<f
     }
     let start = Instant::now();
     loop {
+        if media_cancelled(cancel) { return Err(media_cancel_error()); }
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { return Ok(file); }
         let error = io::Error::last_os_error();
         if !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { return Err(error); }
@@ -329,12 +344,28 @@ fn cache_lock_timeout(path: &Path, timeout: std::time::Duration) -> io::Result<f
 }
 
 pub(crate) fn run_media_command(command: &mut Command, timeout: std::time::Duration) -> io::Result<std::process::ExitStatus> {
+    run_media_command_cancellable(command, timeout, None)
+}
+
+fn run_media_command_cancellable(command: &mut Command, timeout: std::time::Duration, cancel: Option<std::os::fd::RawFd>) -> io::Result<std::process::ExitStatus> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::time::{Duration, Instant};
+    if media_cancelled(cancel) { return Err(media_cancel_error()); }
     command.process_group(0);
+    let parent = std::process::id() as libc::pid_t;
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
+            // If a shell reload destroys the opted-in worker before it can
+            // consume cancellation, its decoder must not survive that worker.
+            if cancel.is_some() {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+            }
             libc::setpriority(libc::PRIO_PROCESS, 0, 19);
             libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
             Ok(())
@@ -345,14 +376,22 @@ pub(crate) fn run_media_command(command: &mut Command, timeout: std::time::Durat
     let pidfd = (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) });
     let start = Instant::now();
     loop {
+        if media_cancelled(cancel) {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+            let _ = child.wait();
+            return Err(media_cancel_error());
+        }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if start.elapsed() < timeout => {
                 if let Some(fd) = &pidfd {
                     let remaining = timeout.saturating_sub(start.elapsed());
                     let ms = remaining.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
-                    let mut event = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                    let ready = unsafe { libc::poll(&mut event, 1, ms) };
+                    let mut events = [
+                        libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                        libc::pollfd { fd: cancel.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+                    ];
+                    let ready = unsafe { libc::poll(events.as_mut_ptr(), events.len() as libc::nfds_t, ms) };
                     if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                         let error = io::Error::last_os_error();
                         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
@@ -422,6 +461,12 @@ fn playback(args: &[String]) -> Result<(), (i32, String)> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::Stdio;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    // Only the QML playback queue enables this pipe contract. Existing CLI
+    // callers and legacy workers keep their original behavior.
+    let cancel = (std::env::var_os("INIR_VIDEO_CANCEL_STDIN").as_deref() == Some(std::ffi::OsStr::new("1")))
+        .then_some(libc::STDIN_FILENO);
+    let cancelled = || media_cancelled(cancel);
+    if cancelled() { return Err((6, String::new())); }
     let (check, force, args) = match args.first().map(String::as_str) {
         Some("--check") => (true,false,&args[1..]),
         Some("--again") => (false,true,&args[1..]),
@@ -459,7 +504,8 @@ fn playback(args: &[String]) -> Result<(), (i32, String)> {
     let parent = output.parent().unwrap();
     if check && !parent.is_dir() { return Err((1,String::new())); }
     fs::create_dir_all(parent).map_err(|e| (5,e.to_string()))?;
-    let _guard = cache_lock_timeout(&output, Duration::from_secs(1805)).map_err(|e| (5,e.to_string()))?;
+    let _guard = cache_lock_cancellable(&output, Duration::from_secs(1805), cancel)
+        .map_err(|e| if cancelled() { (6,String::new()) } else { (5,e.to_string()) })?;
     let stamp = source_stamp(&source).map_err(|e| (2,e.to_string()))?;
     distinct(&stamp)?;
     if !force && playback_current(&output, &stamp, &recipe) { touch(); return Ok(()); }
@@ -474,7 +520,8 @@ fn playback(args: &[String]) -> Result<(), (i32, String)> {
         let mut probe = Command::new("ffprobe");
         probe.args(["-v","error","-select_streams","v:0","-show_entries","stream=width,height,avg_frame_rate","-of","csv=p=0"])
             .arg(&source).stdin(Stdio::null()).stdout(fs::File::create(&probe_file).map_err(|e| (5,e.to_string()))?).stderr(Stdio::null());
-        let status = run_media_command(&mut probe, Duration::from_secs(30)).map_err(|e| (if e.kind() == io::ErrorKind::NotFound {3} else {4}, e.to_string()))?;
+        let status = run_media_command_cancellable(&mut probe, Duration::from_secs(30), cancel)
+            .map_err(|e| if cancelled() { (6,String::new()) } else { (if e.kind() == io::ErrorKind::NotFound {3} else {4}, e.to_string()) })?;
         if !status.success() { return Err((4,"cannot probe playback source".into())); }
         let probe = fs::read_to_string(probe_file).map_err(|e| (4,e.to_string()))?;
         let fields: Vec<_> = probe.lines().next().unwrap_or("").split(',').collect();
@@ -514,7 +561,8 @@ fn playback(args: &[String]) -> Result<(), (i32, String)> {
                 else { cmd.args(["-c:v","libx264","-preset","veryfast","-crf",&(qp+1).to_string()]); }
                 cmd.args(common).arg(&temporary).stdin(Stdio::null()).stdout(Stdio::null())
                     .stderr(fs::File::create(&log).map_err(|e| (5,e.to_string()))?);
-                match run_media_command(&mut cmd, Duration::from_secs(1800)) {
+                match run_media_command_cancellable(&mut cmd, Duration::from_secs(1800), cancel) {
+                    _ if cancelled() => return Err((6,String::new())),
                     Ok(status) if status.success() => { built = true; break; }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Err((3,e.to_string())),
                     _ => {}
@@ -529,6 +577,7 @@ fn playback(args: &[String]) -> Result<(), (i32, String)> {
         let identity = output_identity(&temporary).map_err(|e| (5,e.to_string()))?;
         fs::write(&record, format!("{recipe}\n{}\n{identity}\n",stamp.identity())).map_err(|e| (5,e.to_string()))?;
         distinct(&stamp)?;
+        if cancelled() { return Err((6,String::new())); }
         fs::rename(&temporary, &output).map_err(|e| (5,e.to_string()))?;
         fs::rename(&record, format!("{}.inir-cache",output.display())).map_err(|e| (5,e.to_string()))?;
         playback_prune(parent, &output);
@@ -830,6 +879,30 @@ mod tests {
         assert_eq!(status.code(), Some(7));
         let error = run_media_command(Command::new("sleep").arg("2"), std::time::Duration::from_millis(20)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn media_command_cancellation_wakes_poll_and_reaps_child() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            writer.write_all(b"cancel").unwrap();
+        });
+        let started = Instant::now();
+        let error = run_media_command_cancellable(
+            Command::new("sleep").arg("30"), Duration::from_secs(30), Some(reader.as_raw_fd()),
+        ).unwrap_err();
+        signal.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // A subsequent decoder or fallback must not be spawned.
+        assert_eq!(
+            run_media_command_cancellable(Command::new("false").arg(""), Duration::from_secs(1), Some(reader.as_raw_fd()))
+                .unwrap_err().kind(), io::ErrorKind::Interrupted,
+        );
     }
 
     #[test]
