@@ -34,6 +34,7 @@ pub mod prewarm;
 pub mod pyrt;
 pub mod region;
 pub mod sddm;
+pub mod screen_time;
 pub mod sensors;
 pub mod spicetify;
 pub mod study;

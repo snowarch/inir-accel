@@ -151,6 +151,7 @@ fn main() {
         "ipc-probe" => cmd_ipc_probe(),
         "detect-sensors" | "sensors" => cmd_detect_sensors(rest),
         "resources" => cmd_resources(),
+        "screen-time-history" => inir_core::screen_time::run_cli(rest),
         "scan-plugins" => cmd_scan_plugins(rest),
         "scan-widgets" => cmd_scan_widgets(rest),
         "scan-wallpaper-folders" => inir_core::wallpaper_folders::run_cli(rest),
@@ -318,6 +319,7 @@ Usage:
   inir-accel ipc-probe
   inir-accel detect-sensors [--sysfs /sys]
   inir-accel resources
+  inir-accel screen-time-history <day-file>...
   inir-accel scan-plugins [--defaults <dir>]
   inir-accel scan-widgets <widgets-dir> [generation]
   inir-accel scan-wallpaper-folders <directory> <extension>...
