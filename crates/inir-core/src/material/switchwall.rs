@@ -885,7 +885,11 @@ fn run(paths: &Paths, mut o: Options) -> io::Result<()> {
                 fs::create_dir_all(parent)?;
             }
             if let Ok(out) = File::create(category) {
-                let _ = Command::new(paths.root.join("scripts/ai/gemini-categorize-wallpaper.sh"))
+                let _ = Command::new(std::env::var_os("INIR_CLI")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| xdg("XDG_DATA_HOME", ".local/share").join("inir/cli/inir")))
+                    .arg("__gemini-categorize-wallpaper")
                     .arg(path)
                     .stdin(Stdio::null())
                     .stdout(out)
