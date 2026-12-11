@@ -157,6 +157,7 @@ fn main() {
         "scan-plugins" => cmd_scan_plugins(rest),
         "scan-widgets" => cmd_scan_widgets(rest),
         "scan-wallpaper-folders" => inir_core::wallpaper_folders::run_cli(rest),
+        "wallpaper-paths" => inir_core::wallpaper_folders::run_paths(rest),
         "icon-theme" => cmd_icon_theme(rest),
         "fuzzy-apps" => cmd_fuzzy_apps(rest),
         "guess-icon" => cmd_guess_icon(rest),
@@ -327,6 +328,7 @@ Usage:
   inir-accel scan-plugins [--defaults <dir>]
   inir-accel scan-widgets <widgets-dir> [generation]
   inir-accel scan-wallpaper-folders <directory> <extension>...
+  inir-accel wallpaper-paths <missing|directories|type|first> <path>...
   inir-accel icon-theme <theme> [dark|light]
   inir-accel fuzzy-apps <query> [--sloppy]
   inir-accel guess-icon <app-id>

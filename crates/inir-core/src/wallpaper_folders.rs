@@ -75,6 +75,74 @@ pub fn run_cli(args: &[String]) -> i32 {
     0
 }
 
+fn first_picture(directories: &[String]) -> Option<String> {
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        let first = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| {
+                let path = entry.path();
+                let extension = path.extension()?.to_str()?;
+                if ["png", "jpg", "jpeg", "webp"]
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(extension))
+                {
+                    path.to_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .min();
+        if first.is_some() {
+            return first;
+        }
+    }
+    None
+}
+
+/// Filesystem checks for the wallpaper watcher and folder picker. JSON preserves
+/// names containing whitespace or newlines; directory priority stays intact.
+pub fn run_paths(args: &[String]) -> i32 {
+    let Some((mode, paths)) = args.split_first() else {
+        return 2;
+    };
+    match mode.as_str() {
+        "missing" => {
+            let missing: Vec<_> = paths
+                .iter()
+                .filter(|path| !fs::metadata(path).is_ok_and(|meta| meta.len() > 0))
+                .collect();
+            println!("{}", serde_json::json!(missing));
+        }
+        "directories" => {
+            let directories: Vec<_> = paths
+                .iter()
+                .filter(|path| Path::new(path).is_dir())
+                .collect();
+            println!("{}", serde_json::json!(directories));
+        }
+        "type" if paths.len() == 1 => {
+            return match fs::metadata(&paths[0]) {
+                Ok(meta) if meta.is_dir() => 0,
+                Ok(meta) if meta.is_file() => 1,
+                _ => 2,
+            };
+        }
+        "first" => {
+            if let Some(path) = first_picture(paths) {
+                println!("{}", serde_json::json!(path));
+            } else {
+                return 1;
+            }
+        }
+        _ => return 2,
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +190,25 @@ mod tests {
             FolderInfo::default()
         );
         assert!(scan(&root.join("missing"), &["jpg".into()]).is_empty());
+        let paths = [root.join("missing"), folder.clone(), root.join("empty")]
+            .iter()
+            .map(|path| path.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            first_picture(&paths),
+            Some(folder.join(".secret.jpg").to_str().unwrap().to_owned())
+        );
+        assert_eq!(
+            run_paths(&["type".into(), folder.to_str().unwrap().into()]),
+            0
+        );
+        assert_eq!(
+            run_paths(&["type".into(), folder.join("z.JPG").to_str().unwrap().into()]),
+            1
+        );
+        assert_eq!(
+            run_paths(&["type".into(), root.join("missing").to_str().unwrap().into()]),
+            2
+        );
     }
 }
