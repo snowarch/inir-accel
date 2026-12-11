@@ -21,6 +21,7 @@ pub mod gotheme;
 pub mod helpers;
 pub mod inifile;
 pub mod innertube;
+mod ytmusic_auth;
 pub mod keybinds;
 pub mod lyrics;
 pub mod material;

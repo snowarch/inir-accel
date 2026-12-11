@@ -9,11 +9,10 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DOMAIN: &str = "https://music.youtube.com";
 const API_KEY: &str = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30";
@@ -509,7 +508,7 @@ fn read_cookies(path: &Path) -> Option<(String, HashMap<String, String>)> {
             continue;
         }
         let p: Vec<&str> = line.split('\t').collect();
-        if p.len() >= 7 && (p[0].contains("youtube.com") || p[0].contains("google.com")) {
+        if p.len() >= 7 && matches!(p[0], ".youtube.com" | "youtube.com" | "www.youtube.com" | "music.youtube.com" | ".google.com" | "google.com") {
             let rank = priority(p[0]);
             if rank >= *ranks.get(p[5]).unwrap_or(&-1) {
                 if !cookies.contains_key(p[5]) {
@@ -1047,38 +1046,10 @@ fn account_probe(path: &Path, allow_oauth: bool) -> (bool, String, String) {
     }
 }
 
-// ---- the cookie helper (ytmusic_auth.py, still python)
-
-fn run_helper(args: &[&str], output: Option<&Path>, timeout: u64) -> Option<(bool, String)> {
-    let helper = std::env::var("INIR_YTMUSIC_AUTH").ok()?;
-    let mut cmd = Command::new("python3");
-    cmd.arg(helper).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    if let Some(o) = output {
-        cmd.env("INIR_YTMUSIC_COOKIE_OUTPUT", o);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let deadline = Instant::now() + Duration::from_secs(timeout);
-    loop {
-        if let Some(status) = child.try_wait().ok()? {
-            return Some((status.success(), reader.join().unwrap_or_default()));
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
+// ---- native, user-initiated account connection
 
 fn detect() -> Value {
-    run_helper(&["detect"], None, 15).and_then(|(_, out)| serde_json::from_str(&out).ok()).unwrap_or(json!({}))
+    crate::ytmusic_auth::detect()
 }
 
 fn candidate_path() -> PathBuf {
@@ -1088,12 +1059,11 @@ fn candidate_path() -> PathBuf {
 }
 
 fn extract_to(args: &[&str], candidate: &Path) -> bool {
-    if candidate.exists() && fs::remove_file(candidate).is_err() {
-        return false;
+    match args {
+        ["import", path] => crate::ytmusic_auth::import(Path::new(path), candidate).is_ok(),
+        [browser] => crate::ytmusic_auth::export(browser, candidate).is_ok(),
+        _ => false,
     }
-    run_helper(args, Some(candidate), 90).is_some_and(|(ok, out)| {
-        ok && serde_json::from_str::<Value>(&out).is_ok_and(|d| d["status"] == "success") && candidate.is_file()
-    })
 }
 
 fn promote(candidate: &Path) -> bool {
@@ -1296,13 +1266,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "oauth-poll" => cmd_oauth_poll(arg(0)),
         "connect" => cmd_connect(arg(0)),
         "connect-manual" => cmd_connect_manual(arg(0)),
-        "detect-browsers" => match run_helper(&["detect"], None, 15) {
-            Some((_, out)) if !out.is_empty() => {
-                print!("{out}");
-            }
-            Some(_) => println!(r#"{{"browsers": [], "default": null}}"#),
-            None => emit(&json!({"browsers": [], "default": null, "error": "ytmusic_auth.py did not answer"})),
-        },
+        "detect-browsers" => emit(&detect()),
         "disconnect" | "logout" => {
             let paths = if action == "disconnect" { vec![cookie_path(), itube_oauth_path()] } else { vec![itube_oauth_path()] };
             for p in paths {

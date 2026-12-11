@@ -14,3 +14,4 @@ libc.workspace = true
 regex.workspace = true
 png.workspace = true
 jpeg-decoder.workspace = true
+rusqlite = { version = "0.44.0", features = ["bundled"] }
