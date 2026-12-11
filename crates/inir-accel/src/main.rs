@@ -118,6 +118,7 @@ fn main() {
         "osk-layout-labels" => osk::run_cli(rest),
         "lyrics" => lyrics::run_cli(rest),
         "study-decks" => study::run_cli(rest),
+        "japanese-dictionary" => inir_core::japanese_dictionary::run_cli(rest),
         "compress-discord" => discord_compress::run_cli(rest),
         "discover-provider-models" => aimodels::run_cli(rest),
         "transcribe-audio" => voice::run_cli(rest),
@@ -300,6 +301,7 @@ Usage:
   inir-accel camera-snapshot
   inir-accel lyrics <title> <artist> [album] [duration] [request id]
   inir-accel study-decks list|download <id> [--no-open]
+  inir-accel japanese-dictionary [--db PATH] <command> [args]
   inir-accel compress-discord --input <video> [--output <mp4>] [--target-mb N] [--quiet] [--json] ...
   inir-accel discover-provider-models --provider-id <id> --kind <kind> --models-url <url> --chat-endpoint <url> ...
   inir-accel transcribe-audio --provider probe|local|groq|openai|gemini [--audio <wav>] [--model m] [--endpoint url] ...
