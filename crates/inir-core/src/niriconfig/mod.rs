@@ -36,6 +36,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "get-animation-presets" => set::get_animation_presets(),
         "apply-animation-preset" => set::apply_animation_preset(&a),
         "get-window-rules" => read::get_window_rules(),
+        "replace-app-rules" => replace_app_rules(&a),
         "get-blur" => read::get_blur(),
         "list-cursor-themes" => read::list_cursor_themes(),
         "sync-cursor" => set::sync_cursor(),
@@ -397,12 +398,12 @@ fn mkdtemp(prefix: &str) -> R<TempDir> {
 }
 
 /// `content` validated as if it were `path`, on a scratch copy of the niri dir; `None` for a file outside it.
-fn validate_candidate(path: &Path, content: &str) -> R<Option<(bool, String)>> {
+fn validate_candidate(path: &Path, content: &str, strict: bool) -> R<Option<(bool, String)>> {
     let dir = config_dir();
     let cfg = config_path();
     let Ok(rel) = resolve(path).strip_prefix(resolve(&dir)).map(Path::to_path_buf) else { return Ok(None) };
     if !cfg.exists() {
-        return Ok(Some((true, String::new())));
+        return Ok(Some((!strict, "missing niri config.kdl".to_string())));
     }
     let tmp = mkdtemp("inir-niri-validate-")?;
     let scratch = tmp.0.join("niri");
@@ -414,6 +415,7 @@ fn validate_candidate(path: &Path, content: &str) -> R<Option<(bool, String)>> {
     pyrt::write_text(&target, content)?;
     let checked = match run(&["niri", "validate", "-c", &path_str(&scratch.join("config.kdl"))], Some(5)) {
         Ok(r) => (r.code == 0, strip(&(r.out + &r.err)).to_string()),
+        Err(err) if strict => (false, err),
         Err(_) => (true, String::new()),
     };
     Ok(Some(checked))
@@ -449,7 +451,7 @@ fn invalid(err: &str) -> i32 {
 
 /// Validate first, then write; a file outside the niri dir is written, validated and put back.
 pub(crate) fn write_validated(path: &Path, content: &str) -> R<i32> {
-    if let Some((valid, err)) = validate_candidate(path, content)? {
+    if let Some((valid, err)) = validate_candidate(path, content, false)? {
         if !valid {
             return Ok(invalid(&err));
         }
@@ -470,6 +472,58 @@ pub(crate) fn write_validated(path: &Path, content: &str) -> R<i32> {
         return Ok(invalid(&err));
     }
     emit(&obj(vec![("success", Json::Bool(true)), ("file", s(&path_str(path)))]));
+    Ok(0)
+}
+
+/// Publish the existing Settings app-rule block only after the real Niri
+/// validator accepts the staged configuration. The caller preserves the text
+/// outside its managed block; this operation owns validation and publication.
+fn replace_app_rules(args: &[&str]) -> R<i32> {
+    use std::os::unix::fs::PermissionsExt;
+    let [rel, content] = args else { return Ok(error("replace-app-rules requires relative file and text")) };
+    if !matches!(*rel, "config.kdl" | "config.d/90-user-extra.kdl") {
+        return Ok(error("unsupported app rules file"));
+    }
+    let dir = config_dir();
+    let path = dir.join(rel);
+    let parent = path.parent().expect("config parent");
+    // A copied symlink must never cause validation to change a live file.
+    if !config_path().is_file()
+        || std::fs::symlink_metadata(config_path()).is_ok_and(|m| m.file_type().is_symlink())
+        || resolve(parent) != resolve(&dir).join(Path::new(rel).parent().unwrap_or(Path::new("")))
+    {
+        return Ok(error("missing or linked Niri config"));
+    }
+    let (before, mode) = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => (Some(std::fs::read(&path).map_err(|e| pyrt::os_exc(&e, &path))?), m.permissions().mode() & 0o777),
+        Ok(_) => return Ok(error("refusing nonregular Niri app rules file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, 0o644),
+        Err(e) => return Err(pyrt::os_exc(&e, &path)),
+    };
+    match validate_candidate(&path, content, true)? {
+        Some((true, _)) => {}
+        Some((false, why)) => return Ok(invalid(&why)),
+        None => return Ok(error("Niri app rules outside config directory")),
+    }
+    if before.as_deref() == Some(content.as_bytes()) {
+        emit(&obj(vec![("success", Json::Bool(true)), ("file", s(&path_str(&path)))]));
+        return Ok(0);
+    }
+    pyrt::makedirs(parent)?;
+    let stage = mkdtemp(&format!("{}/.inir-app-rules-", path_str(parent)))?;
+    let candidate = stage.0.join("rules.kdl");
+    pyrt::write_text(&candidate, content)?;
+    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(mode)).map_err(|e| pyrt::os_exc(&e, &candidate))?;
+    // Do not clobber a concurrent edit while validation was running.
+    let unchanged = match &before {
+        Some(bytes) => std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) && std::fs::read(&path).is_ok_and(|b| &b == bytes),
+        None => std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+    };
+    if !unchanged {
+        return Ok(error("Niri app rules changed during validation; retry"));
+    }
+    std::fs::rename(&candidate, &path).map_err(|e| pyrt::os_exc(&e, &path))?;
+    emit(&obj(vec![("success", Json::Bool(true)), ("file", s(&path_str(&path)))]));
     Ok(0)
 }
 
