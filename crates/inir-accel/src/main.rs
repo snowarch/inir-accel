@@ -413,6 +413,48 @@ fn cmd_region(args: &[String]) -> i32 {
 }
 
 fn cmd_thumbgen(args: &[String]) -> i32 {
+    use std::os::unix::fs::FileTypeExt;
+    use std::process::Stdio;
+
+    // Keep batch workers and their file-cache accounting outside inir.service.
+    // On desktops without a usable user manager, run the same native worker
+    // directly. Both routes preserve stdout's progress protocol.
+    if env::var_os("INIR_THUMBGEN_SCOPED").is_none() {
+        if let Ok(exe) = env::current_exe() {
+            let manager = env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .is_some_and(|dir| {
+                    std::fs::metadata(dir.join("systemd/private"))
+                        .is_ok_and(|meta| meta.file_type().is_socket())
+                });
+            if manager
+                && Command::new("timeout")
+                    .args(["3s", "systemctl", "--user", "show-environment"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            {
+                let _ = Command::new("systemd-run")
+                    .args(["--user", "--scope", "--quiet", "--collect",
+                        "--property=Description=iNiR wallpaper thumbnails",
+                        "--setenv=INIR_THUMBGEN_SCOPED=1", "--setenv=GIO_USE_VFS=local", "--"])
+                    .arg(&exe)
+                    .arg("thumbgen")
+                    .args(args)
+                    .exec();
+            }
+            // exec, rather than change the process environment in place.
+            let err = Command::new(exe)
+                .arg("thumbgen")
+                .args(args)
+                .env("INIR_THUMBGEN_SCOPED", "1")
+                .env("GIO_USE_VFS", "local")
+                .exec();
+            eprintln!("inir-accel thumbgen: {err}");
+            return 1;
+        }
+    }
     match thumbgen::run_cli(args) {
         Ok(()) => 0,
         Err(e) => {

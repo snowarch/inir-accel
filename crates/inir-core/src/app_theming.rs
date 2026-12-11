@@ -688,7 +688,7 @@ pub fn editor_target_cli(args: &[String]) -> i32 {
     }
     let [root, name, extra @ ..] = args else { return 2 };
     let Some(target) = targets::Target::parse(name) else { return 2 };
-    if !extra.is_empty() && !["umbriel","gtk-kde","spicetify"].contains(&name.as_str()) { return 2; }
+    if !extra.is_empty() && !["umbriel","gtk-kde","spicetify","cava"].contains(&name.as_str()) { return 2; }
     match Paths::new(PathBuf::from(root)).and_then(|p| {
         fs::create_dir_all(&p.generated)?;
         let cfg = config(&p.config_file)?;
@@ -696,6 +696,13 @@ pub fn editor_target_cli(args: &[String]) -> i32 {
             "umbriel" if extra.len() <= 1 => compositor_targets::umbriel(&p,&cfg,extra.first().map(String::as_str)),
             "gtk-kde" => gtk_target::run(&p,&cfg,extra),
             "spicetify" => spicetify_target::run(&p,&cfg,extra),
+            "cava" if extra.len() == 1 => {
+                let _guard = lock(&p.generated.join("applycolor.lock"))?;
+                if !extra[0].is_empty() {
+                    files::put(&p.generated.join("cava-active-cover.path"), format!("{}\n", extra[0]).as_bytes())?;
+                }
+                target.run(&p, &cfg)
+            }
             _ if extra.is_empty() => target.run(&p,&cfg),
             _ => Err(io::Error::other("invalid app target arguments")),
         }
