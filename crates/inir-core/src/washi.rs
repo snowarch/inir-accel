@@ -338,7 +338,7 @@ pub fn default_request() -> Request {
     tune.insert("light".to_string(), Tune { tone: -8.0, warmth: Some(38.0), ..Tune::default() });
     Request {
         language: "iris".into(),
-        material: "black".into(),
+        material: "wallpaper".into(),
         accent: "blue".into(),
         accent_hue: 212.0,
         highlight: "orange".into(),
@@ -1541,7 +1541,7 @@ fn build(req: &Request, name: &str, opts: Options) -> Palette {
     let widgets = tune.widgets.map_or(s.widgets, |w| clamp_f(w / 100.0, 0.4, 1.6));
     let mut material = req.material.as_str();
     if s.material(material).is_none() && material != "wallpaper" && material != "theme" {
-        material = "black";
+        material = "wallpaper";
     }
     let ramp = lang.ramp(s, paper_of(lang, s, material, req));
     let mut v = Solver { lang, s, req, ramp, grounds: ramp.all(), colour, opts, families };
@@ -2462,7 +2462,9 @@ pub fn run_cli(args: &[String], opts: Options) -> i32 {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
         let base = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tmp = dir.join(format!(".{base}.tmp"));
-        let res = std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path));
+        let res = std::fs::create_dir_all(dir)
+            .and_then(|_| std::fs::write(&tmp, &data))
+            .and_then(|_| std::fs::rename(&tmp, path));
         if let Err(e) = res {
             eprintln!("inir-washi: {e}");
         }
