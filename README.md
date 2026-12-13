@@ -36,6 +36,18 @@ It sits next to the other pieces of iNiR and does not step on them:
 
 ## Numbers
 
+On 2026-12-13, **inir-accel 0.1.8** on a Ryzen 7 5700G running Linux 7.3 returned these
+median internal timings across nine `inir-accel bench` runs with separate cache directories.
+The shell directory was excluded to isolate these three operations.
+
+| Operation | Median |
+|---|---:|
+| Washi palette, three schemes and seven styles | 60.04 ms |
+| Sensor discovery and telemetry sample | 0.70 ms |
+| Scan 120 desktop entries, fuzzy search and icon lookup | 4.05 ms |
+
+### Historical wallpaper and helper measurements
+
 inir-accel 0.1.4, 2026-11-14, on a Ryzen 7 5700G with Linux 7.3, each run from an empty cache:
 
 | What the shell does | Input | Time |
