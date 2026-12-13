@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "inir-accel"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "inir-core",
  "rayon",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "inir-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "image",
  "jpeg-decoder",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "inir-qml-plugin"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cxx",
  "cxx-qt",

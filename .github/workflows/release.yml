@@ -59,6 +59,15 @@ jobs:
           pattern: inir-accel-*
           path: out
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" out/*.tar.gz out/*.sha256 --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+      - name: Publish for the tagged commit's channel
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          flags=()
+          case "$status" in
+            ahead|diverged) flags+=(--prerelease --latest=false) ;;
+            behind|identical) ;;
+            *) echo "Unknown main ancestry: $status" >&2; exit 1 ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" out/*.tar.gz out/*.sha256 --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes "${flags[@]}"
         env:
           GH_TOKEN: ${{ github.token }}
