@@ -243,13 +243,13 @@ def oklab_lightness(color: str) -> float:
 
 
 def compare_washi(orig: Run, port: Run) -> list:
-    """V35 deliberately changes app roles; the rest of the V32 solve is unchanged."""
+    """V36 deliberately changes app roles; the rest of the V32 solve is unchanged."""
     if orig.rc or port.rc:
         return compare(orig, port, what=("rc", "stdout", "files"))
     try:
         before, after = json.loads(orig.stdout), json.loads(port.stdout)
-        if before["version"] != 32 or after["version"] != 35:
-            return ["  unexpected washi solver versions (expected 32 -> 35)"]
+        if before["version"] != 32 or after["version"] != 36:
+            return ["  unexpected washi solver versions (expected 32 -> 36)"]
         problems = []
         path = "out/iris-washi.json"
         if orig.files.get(path) != orig.stdout.rstrip(b"\n") or port.files.get(path) != port.stdout.rstrip(b"\n"):

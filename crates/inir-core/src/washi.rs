@@ -14,7 +14,7 @@ use crate::gomath;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub const VERSION: i32 = 35;
+pub const VERSION: i32 = 36;
 
 // ---------------------------------------------------------------- colour (colour.go)
 
@@ -313,6 +313,8 @@ pub struct Request {
     pub language: String,
     pub variant: String,
     pub material: String,
+    /// Keep the exact Black shell paper in applications instead of the night floor.
+    pub pure_black_apps: bool,
     pub glass: bool,
     pub ink_style: String,
     pub dark_style: String,
@@ -382,6 +384,13 @@ pub fn decode_request(raw: &str) -> Result<Request, String> {
     keep(set_str(&obj, "language", &mut req.language));
     keep(set_str(&obj, "variant", &mut req.variant));
     keep(set_str(&obj, "material", &mut req.material));
+    for v in gojson::fields(&obj, "pureBlackApps") {
+        match gojson::boolean(v) {
+            Ok(Some(b)) => req.pure_black_apps = b,
+            Ok(None) => {}
+            Err(e) => keep(Err(e)),
+        }
+    }
     for v in gojson::fields(&obj, "glass") {
         match gojson::boolean(v) {
             Ok(Some(b)) => req.glass = b,
@@ -474,6 +483,9 @@ pub fn encode_request(req: &Request) -> String {
         s(&mut o, "variant", &req.variant);
     }
     s(&mut o, "material", &req.material);
+    if req.pure_black_apps {
+        o.push_str("\"pureBlackApps\":true,");
+    }
     if req.glass {
         o.push_str("\"glass\":true,");
     }
@@ -1361,7 +1373,7 @@ impl Solver<'_> {
         // Share the solved shell paper, except Black in the dark scheme:
         // opaque app windows need the original night floor to retain depth.
         let mut base = parse_hex(&p.surface).unwrap_or_default().lch();
-        let night_floor = s.dark && s.name == "dark" && self.req.material == "black" && base.l < APPS_NIGHT_L;
+        let night_floor = s.dark && s.name == "dark" && self.req.material == "black" && !self.req.pure_black_apps && base.l < APPS_NIGHT_L;
         if night_floor {
             base = LCH { l: APPS_NIGHT_L, c: gmax(pc.c, 0.004), h: pc.h };
             if self.req.glass && seed_lch(&self.req.seeds.wallpaper).is_some_and(|c| c.c >= 0.02) {
@@ -2553,6 +2565,24 @@ mod family_tests {
         assert!(soft.0 < even.0 && even.0 < vivid.0, "accent {soft:?} {even:?} {vivid:?}");
         assert!(soft.1 < even.1 && even.1 < vivid.1, "highlight {soft:?} {even:?} {vivid:?}");
         assert!(soft.2 < even.2 && even.2 < vivid.2, "widgets {soft:?} {even:?} {vivid:?}");
+    }
+
+    #[test]
+    fn black_app_paper_is_an_independent_choice() {
+        let soft = decode_request(r#"{"language":"material","material":"black"}"#).unwrap();
+        let pure = decode_request(r#"{"language":"material","material":"black","pureBlackApps":true}"#).unwrap();
+        assert!(!soft.pure_black_apps && pure.pure_black_apps);
+        assert_eq!(decode_request(&encode_request(&pure)).unwrap(), pure);
+        assert_eq!(decode_request(&encode_request(&soft)).unwrap(), soft);
+        let a = solve_schemes(&soft, "k");
+        let b = solve_schemes(&pure, "k");
+        assert_eq!(a.schemes["dark"].surface, b.schemes["dark"].surface);
+        assert_eq!(b.schemes["dark"].surface, "#000000");
+        assert_eq!(b.schemes["dark"].apps["background"], "#000000");
+        assert_ne!(a.schemes["dark"].apps["background"], "#000000");
+        for name in ["ink", "light"] {
+            assert_eq!(a.schemes[name].apps, b.schemes[name].apps);
+        }
     }
 
     #[test]
