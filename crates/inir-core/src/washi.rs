@@ -14,7 +14,7 @@ use crate::gomath;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub const VERSION: i32 = 34;
+pub const VERSION: i32 = 35;
 
 // ---------------------------------------------------------------- colour (colour.go)
 
@@ -1358,9 +1358,19 @@ impl Solver<'_> {
             pc.h = self.lang.neutral_hue;
         }
         let sign = if s.dark { 1.0 } else { -1.0 };
-        // A shared material is the solved opaque shell paper. Preserve its
-        // chroma and lightness; only the elevated application planes vary.
-        let base = parse_hex(&p.surface).unwrap_or_default().lch();
+        // Share the solved shell paper, except Black in the dark scheme:
+        // opaque app windows need the original night floor to retain depth.
+        let mut base = parse_hex(&p.surface).unwrap_or_default().lch();
+        let night_floor = s.dark && s.name == "dark" && self.req.material == "black" && base.l < APPS_NIGHT_L;
+        if night_floor {
+            base = LCH { l: APPS_NIGHT_L, c: gmax(pc.c, 0.004), h: pc.h };
+            if self.req.glass && seed_lch(&self.req.seeds.wallpaper).is_some_and(|c| c.c >= 0.02) {
+                let frost = paper_of(self.lang, s, "wallpaper", self.req);
+                base.h = frost.h;
+                base.c = gmax(base.c, gmin(frost.c, 0.008));
+            }
+        }
+        let paper = if night_floor { base.rgb().hex() } else { p.surface.clone() };
         let at = |d: f64, c_scale: f64| -> String {
             let mut q = base;
             let d = if s.dark { d * APPS_NIGHT_STEP } else { d };
@@ -1415,7 +1425,7 @@ impl Solver<'_> {
         // consume the resolved accent as text/selection; change its tone
         // only if the app's own planes require additional contrast.
         let app_planes: Vec<RGB> = [
-            p.surface.clone(), at(0.02, 1.0), at(0.04, 1.05), at(0.065, 1.1), at(0.09, 1.15),
+            paper.clone(), at(0.02, 1.0), at(0.04, 1.05), at(0.065, 1.1), at(0.09, 1.15),
         ].iter().map(|hex| parse_hex(hex).unwrap_or_default()).collect();
         let resolved = parse_hex(&p.accent).unwrap_or_default();
         // Test the published RGB bytes, not an unquantized intermediate or
@@ -1449,8 +1459,8 @@ impl Solver<'_> {
             m.insert(k.to_string(), v);
         };
         // Dim is darker and Bright lighter in both polarities (at moves toward the ink: darker on paper).
-        put("background", p.surface.clone());
-        put("surface", p.surface.clone());
+        put("background", paper.clone());
+        put("surface", paper);
         put("surfaceDim", at(-0.03 * sign, 1.0));
         put("surfaceBright", at(0.035 * sign, 1.0));
         put("surfaceContainerLowest", at(-0.012, 0.8));
@@ -1505,6 +1515,7 @@ impl Solver<'_> {
 const PAPER_FILL_C: f64 = 0.12;
 const APPS_ALERT_C: [f64; 2] = [0.11, 0.12];
 const APPS_PAPER_FROM_L: f64 = 0.62;
+const APPS_NIGHT_L: f64 = 0.18;
 const APPS_NIGHT_STEP: f64 = 1.45;
 
 fn hexes(cs: &[RGB]) -> Vec<String> {

@@ -233,14 +233,23 @@ def colour_contrast(a: str, b: str) -> float:
     return (high + 0.05) / (low + 0.05)
 
 
+def oklab_lightness(color: str) -> float:
+    rgb = [int(color[i:i+2], 16) / 255 for i in (1, 3, 5)]
+    r, g, b = [v / 12.92 if v <= 0.04045 else ((v+0.055)/1.055)**2.4 for v in rgb]
+    l = (0.4122214708*r+0.5363325363*g+0.0514459929*b)**(1/3)
+    m = (0.2119034982*r+0.6806995451*g+0.1073969566*b)**(1/3)
+    s = (0.0883024619*r+0.2817188376*g+0.6299787005*b)**(1/3)
+    return 0.2104542553*l+0.7936177850*m-0.0040720468*s
+
+
 def compare_washi(orig: Run, port: Run) -> list:
-    """V34 deliberately changes app roles; the rest of the V32 solve is unchanged."""
+    """V35 deliberately changes app roles; the rest of the V32 solve is unchanged."""
     if orig.rc or port.rc:
         return compare(orig, port, what=("rc", "stdout", "files"))
     try:
         before, after = json.loads(orig.stdout), json.loads(port.stdout)
-        if before["version"] != 32 or after["version"] != 34:
-            return ["  unexpected washi solver versions (expected 32 -> 34)"]
+        if before["version"] != 32 or after["version"] != 35:
+            return ["  unexpected washi solver versions (expected 32 -> 35)"]
         problems = []
         path = "out/iris-washi.json"
         if orig.files.get(path) != orig.stdout.rstrip(b"\n") or port.files.get(path) != port.stdout.rstrip(b"\n"):
@@ -253,7 +262,12 @@ def compare_washi(orig: Run, port: Run) -> list:
             if old.keys() != apps.keys() or not all(re.fullmatch(r"#[0-9a-fA-F]{6}", c) for c in apps.values()):
                 problems.append(f"  {name}: app role set or RGB encoding changed")
                 continue
-            if apps["background"] != palette["surface"] or apps["surface"] != palette["surface"]:
+            request = json.loads(after["request"])
+            black_night = name == "dark" and request.get("material") == "black" and oklab_lightness(palette["surface"]) < 0.18
+            if black_night:
+                if oklab_lightness(apps["background"]) < 0.175 or apps["background"] != apps["surface"]:
+                    problems.append(f"  {name}: Black app paper lost its night floor")
+            elif apps["background"] != palette["surface"] or apps["surface"] != palette["surface"]:
                 problems.append(f"  {name}: application paper differs from shell paper")
             for key in ("primaryContainer", "onPrimaryContainer", "success", "shadow", "scrim"):
                 if apps[key] != old[key]:
