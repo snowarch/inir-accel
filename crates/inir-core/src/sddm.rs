@@ -508,22 +508,34 @@ fn login_layout(config: &Json, look: &str) -> (String, Option<String>) {
     if !matches!(look, "classic" | "iris" | "waffle" | "nihil") {
         return empty;
     }
-    let Some(scene) = dig(config, &["lock", "loginDesigns", look]) else { return empty };
+    let style = dig(config, &["lock", "loginStyle"]).map_or("lens".to_string(), pyrt::str_of);
+    let scope = if look == "iris" {
+        format!("iris:{}", if matches!(style.as_str(), "cover" | "frame" | "lens") { style.as_str() } else { "lens" })
+    } else { look.to_string() };
+    let scoped = look == "iris" && ["iris:cover", "iris:frame", "iris:lens"].iter()
+        .any(|key| dig(config, &["lock", "loginDesigns", key]).is_some());
+    let scene = if scoped { dig(config, &["lock", "loginDesigns", &scope]) }
+        else { dig(config, &["lock", "loginDesigns", look]) };
+    let Some(scene) = scene else { return empty };
     if !matches!(scene.get("enabled"), Some(Json::Bool(true))) {
         return empty;
     }
     let mut fields = vec!["v:1".to_string()];
     for key in ["cx", "cy", "ux", "uy", "size", "weight", "dim", "blur", "panel", "radius",
                 "zoom", "focusX", "focusY", "clock", "date", "avatar", "name", "twelve", "seconds",
-                "align", "card", "type", "picture", "tint", "bar", "showClock"] {
+                "align", "card", "type", "picture", "tint", "bar", "showClock",
+                "dateX", "dateY", "avatarX", "avatarY", "nameX", "nameY", "passwordX", "passwordY",
+                "controlsX", "controlsY", "sessionX", "sessionY", "hostX", "hostY"] {
         let Some(value) = scene.get(key) else { continue };
         if let Ok(n) = pyrt::str_of(value).parse::<i32>() {
             fields.push(format!("{key}:{}", n.clamp(0, 200)));
         }
     }
-    if let Some(Json::Str(hex)) = scene.get("accent") {
-        if hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
-            fields.push(format!("accent:{}", &hex[1..]));
+    for key in ["accent", "backgroundColor"] {
+        if let Some(Json::Str(hex)) = scene.get(key) {
+            if hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
+                fields.push(format!("{key}:{}", &hex[1..]));
+            }
         }
     }
     let path = match (scene.get("picture"), scene.get("path")) {
@@ -597,6 +609,20 @@ mod tests {
         assert_eq!(login_layout(&config, "nihil"), (String::new(), None));
         assert_eq!(login_layout(&config, "classic"), (String::new(), None));
         assert_eq!(login_layout(&config, "waffle"), ("v:1|picture:2".to_string(), None));
+    }
+
+    #[test]
+    fn login_layout_selects_composition() {
+        let config = py::json_loads(r##"{"lock":{"loginStyle":"frame","loginDesigns":{
+            "iris":{"enabled":true,"cx":5},
+            "iris:lens":{"enabled":true,"cx":10},
+            "iris:frame":{"enabled":true,"cx":75,"dateX":40,"controlsY":85,"backgroundColor":"#314159"}
+        }}}"##).unwrap();
+        assert_eq!(login_layout(&config, "iris").0, "v:1|cx:75|dateX:40|controlsY:85|backgroundColor:314159");
+        let missing = py::json_loads(r#"{"lock":{"loginStyle":"cover","loginDesigns":{
+            "iris":{"enabled":true,"cx":5},"iris:lens":{"enabled":true,"cx":10}
+        }}}"#).unwrap();
+        assert_eq!(login_layout(&missing, "iris"), (String::new(), None));
     }
 
     #[test]
