@@ -289,7 +289,7 @@ fn video_frame(video: &Path) -> Option<PathBuf> {
     })?;
     let out = dir.join("frame.png");
     let mut child = Command::new("ffmpeg")
-        .args(["-y", "-i"])
+        .args(["-y", "-protocol_whitelist", "file,pipe", "-i"])
         .arg(video)
         .args(["-vframes", "1", "-update", "1", "-f", "image2"])
         .arg(&out)
@@ -483,6 +483,56 @@ pub(crate) fn apply_native(home: &Path, generated: &Path, config: &serde_json::V
     if sync(theme,home,generated,&config,shell) == 0 { Ok(()) } else { Err(std::io::Error::other("SDDM theme sync failed")) }
 }
 
+// Only the selected family's drawing crosses into the greeter. Do not
+// publish preset names, user paths, arbitrary INI keys or executable QML.
+// Only publish a decoded frame to the shared, readable greeter directory.
+// Never copy an arbitrary user-supplied path into a world-readable file.
+fn studio_picture(assets: &Path, path: &str) -> bool {
+    let src = Path::new(path);
+    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "avif" | "gif" | "webp" | "mp4" | "webm" | "mkv" | "mov")
+        || !src.is_file()
+    {
+        return false;
+    }
+    let Some(frame) = video_frame(src) else { return false };
+    let copied = copy_asset(assets, &frame, "studio-picture.png");
+    if let Some(dir) = frame.parent() {
+        let _ = fs::remove_dir_all(dir);
+    }
+    copied
+}
+
+fn login_layout(config: &Json, look: &str) -> (String, Option<String>) {
+    let empty = (String::new(), None);
+    if !matches!(look, "classic" | "iris" | "waffle" | "nihil") {
+        return empty;
+    }
+    let Some(scene) = dig(config, &["lock", "loginDesigns", look]) else { return empty };
+    if !matches!(scene.get("enabled"), Some(Json::Bool(true))) {
+        return empty;
+    }
+    let mut fields = vec!["v:1".to_string()];
+    for key in ["cx", "cy", "ux", "uy", "size", "weight", "dim", "blur", "panel", "radius",
+                "zoom", "focusX", "focusY", "clock", "date", "avatar", "name", "twelve", "seconds",
+                "align", "card", "type", "picture", "tint", "bar", "showClock"] {
+        let Some(value) = scene.get(key) else { continue };
+        if let Ok(n) = pyrt::str_of(value).parse::<i32>() {
+            fields.push(format!("{key}:{}", n.clamp(0, 200)));
+        }
+    }
+    if let Some(Json::Str(hex)) = scene.get("accent") {
+        if hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
+            fields.push(format!("accent:{}", &hex[1..]));
+        }
+    }
+    let path = match (scene.get("picture"), scene.get("path")) {
+        (Some(Json::Int(2)), Some(Json::Str(path))) if Path::new(path).is_absolute() => Some(path.clone()),
+        _ => None,
+    };
+    (fields.join("|"), path)
+}
+
 fn sync(theme: &Path, home: &Path, generated: &Path, config: &Json, shell: &Path) -> i32 {
     let assets = theme.join("assets");
     let colors = read_colors(&generated);
@@ -495,6 +545,12 @@ fn sync(theme: &Path, home: &Path, generated: &Path, config: &Json, shell: &Path
     let custom = matches!(iris.iter().find(|(k, _)| *k == "irisSceneSource"), Some((_, Json::Str(v))) if v == "custom");
     values.extend(iris);
     values.extend(read_waffle(&config));
+    let (layout, chosen) = login_layout(config, &appearance);
+    let studio_picture = if chosen.is_some_and(|path| studio_picture(&assets, &path)) {
+        "assets/studio-picture.png"
+    } else { "" };
+    values.push(("studioLayout", s(&layout)));
+    values.push(("studioPicture", s(studio_picture)));
     let own = dig(&config, &["iris", "lock", "scene", "path"]).filter(|v| v.truthy()).map_or(String::new(), pyrt::str_of);
     let own = own.strip_prefix("file://").unwrap_or(&own).to_string();
     let picture = if custom && update_picture(&assets, &own, "lock-picture.png") { "assets/lock-picture.png" } else { "" };
@@ -525,6 +581,23 @@ fn sync(theme: &Path, home: &Path, generated: &Path, config: &Json, shell: &Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_layout_is_scoped_and_cannot_inject_settings() {
+        let config = py::json_loads(r##"{"lock":{"loginDesigns":{
+            "iris":{"enabled":true,"cx":45,"radius":-5,"dim":400,"accent":"#a9b8C7","picture":2,
+                     "path":"/home/person/my photo.png","name":"1\\nappearance=other","bar":"3|tint:4"},
+            "nihil":{"enabled":false,"cx":60},
+            "waffle":{"enabled":true,"accent":"#ffzz11","picture":2,"path":"other"}
+        }}}"##).unwrap();
+        let (layout, path) = login_layout(&config, "iris");
+        assert_eq!(layout, "v:1|cx:45|dim:200|radius:0|picture:2|accent:a9b8C7");
+        assert_eq!(path.as_deref(), Some("/home/person/my photo.png"));
+        assert!(!studio_picture(Path::new("/nonexistent"), "Cargo.toml"));
+        assert_eq!(login_layout(&config, "nihil"), (String::new(), None));
+        assert_eq!(login_layout(&config, "classic"), (String::new(), None));
+        assert_eq!(login_layout(&config, "waffle"), ("v:1|picture:2".to_string(), None));
+    }
 
     #[test]
     fn theme_updates_preserve_options_and_report_failure() {
