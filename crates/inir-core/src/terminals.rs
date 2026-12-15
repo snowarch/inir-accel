@@ -819,21 +819,24 @@ fn yazi(c: &Dict, out: &str, home: &str) -> R<()> {
 
 [mgr]
 cwd = {{ fg = "{primary}" }}
-hovered         = {{ fg = "{bg}", bg = "{primary}" }}
-preview_hovered = {{ underline = true }}
 find_keyword    = {{ fg = "{yellow}", italic = true }}
 find_position   = {{ fg = "{magenta}", bg = "reset", italic = true }}
+symlink_target  = {{ italic = true }}
 marker_selected = {{ fg = "{green}", bg = "{green}" }}
+marker_marked   = {{ fg = "{cyan}", bg = "{cyan}" }}
 marker_copied   = {{ fg = "{yellow}", bg = "{yellow}" }}
 marker_cut      = {{ fg = "{red}", bg = "{red}" }}
-tab_active      = {{ fg = "{bg}", bg = "{sel_bg}" }}
-tab_inactive    = {{ fg = "{fg_dim}", bg = "{sel_bg}" }}
-tab_width       = 1
 border_symbol   = "│"
 border_style    = {{ fg = "{gray}" }}
 count_copied    = {{ fg = "{bg}", bg = "{yellow}" }}
 count_cut       = {{ fg = "{bg}", bg = "{red}" }}
 count_selected  = {{ fg = "{bg}", bg = "{primary}" }}
+
+[tabs]
+active   = {{ fg = "{bg}", bg = "{sel_bg}" }}
+inactive = {{ fg = "{fg_dim}", bg = "{sel_bg}" }}
+sep_inner = {{ open = "", close = "" }}
+sep_outer = {{ open = "", close = "" }}
 
 [mode]
 normal_main = {{ fg = "{bg}", bg = "{primary}", bold = true }}
@@ -843,18 +846,23 @@ select_alt  = {{ fg = "{bg}", bg = "{green}", bold = true }}
 unset_main  = {{ fg = "{bg}", bg = "{magenta}", bold = true }}
 unset_alt   = {{ fg = "{bg}", bg = "{magenta}", bold = true }}
 
+[indicator]
+parent  = {{ reversed = true }}
+current = {{ reversed = true }}
+preview = {{ underline = true }}
+padding = {{ open = "", close = "" }}
+
 [status]
-separator_open  = ""
-separator_close = ""
-separator_style = {{ fg = "{sel_bg}", bg = "{sel_bg}" }}
+sep_left  = {{ open = "", close = "" }}
+sep_right = {{ open = "", close = "" }}
 progress_label  = {{ fg = "{fg}", bold = true }}
 progress_normal = {{ fg = "{primary}", bg = "{sel_bg}" }}
 progress_error  = {{ fg = "{red}", bg = "{sel_bg}" }}
-permissions_t   = {{ fg = "{primary}" }}
-permissions_r   = {{ fg = "{yellow}" }}
-permissions_w   = {{ fg = "{red}" }}
-permissions_x   = {{ fg = "{green}" }}
-permissions_s   = {{ fg = "{gray}" }}
+perm_sep   = {{ fg = "{gray}" }}
+perm_type  = {{ fg = "{primary}" }}
+perm_read  = {{ fg = "{yellow}" }}
+perm_write = {{ fg = "{red}" }}
+perm_exec  = {{ fg = "{green}" }}
 
 [input]
 border   = {{ fg = "{primary}" }}
@@ -862,7 +870,7 @@ title    = {{}}
 value    = {{}}
 selected = {{ reversed = true }}
 
-[select]
+[pick]
 border   = {{ fg = "{primary}" }}
 active   = {{ fg = "{magenta}", bold = true }}
 inactive = {{}}
@@ -881,11 +889,10 @@ separator       = "  "
 separator_style = {{ fg = "{gray}" }}
 
 [help]
-on      = {{ fg = "{magenta}" }}
-run     = {{ fg = "{cyan}" }}
-desc    = {{ fg = "{gray}" }}
+border  = {{ fg = "{primary}" }}
+chord   = {{ fg = "{magenta}" }}
+action  = {{ fg = "{cyan}" }}
 hovered = {{ bg = "{sel_bg}", bold = true }}
-footer  = {{ fg = "{sel_bg}", bg = "{fg_dim}" }}
 
 [filetype]
 rules = [
@@ -899,36 +906,50 @@ rules = [
   {{ mime = "application/x-bzip2",         fg = "{red}" }},
   {{ mime = "application/x-7z-compressed", fg = "{red}" }},
   {{ mime = "application/x-rar",           fg = "{red}" }},
-  {{ name = "*",  fg = "{fg_dim}" }},
-  {{ name = "*/", fg = "{primary}" }},
+  {{ url = "*",  fg = "{fg_dim}" }},
+  {{ url = "*/", fg = "{primary}" }},
 ]
 "#
     );
     write_out(out, &config)?;
     let theme = PathBuf::from(format!("{home}/.config/yazi/theme.toml"));
-    let flavor = "use = \"ii-auto\"";
-    if exists(&theme) {
-        let content = read_text(&theme)?;
-        if content.contains("[flavor]") {
-            if re(r#"(?m)^use\s*=\s*"ii-auto""#).is_match(&content) {
-                println!("✓ Generated yazi flavor (already using ii-auto)");
-            } else if re(r"(?m)^use\s*=").is_match(&content) {
-                write_text(&theme, &sub(&re(r"(?m)^(use\s*=).*$"), "use = \"ii-auto\"", &content, 1)?)?;
-                println!("✓ Generated yazi flavor and updated theme.toml");
-            } else {
-                write_text(&theme, &content.replace("[flavor]", &format!("[flavor]\n{flavor}")))?;
-                println!("✓ Generated yazi flavor and added use directive");
-            }
-        } else {
-            append_text(&theme, &format!("\n[flavor]\n{flavor}\n"))?;
-            println!("✓ Generated yazi flavor and added [flavor] section");
-        }
-    } else {
-        makedirs(theme.parent().unwrap())?;
-        write_text(&theme, &format!("[flavor]\n{flavor}\n"))?;
-        println!("✓ Generated yazi flavor and created theme.toml");
-    }
+    use crate::app_theming::files;
+    let old = files::read(&theme).map_err(|e| pyrt::os_exc(&e, &theme))?;
+    let content = std::str::from_utf8(old.as_deref().unwrap_or_default()).map_err(|e| exc("ValueError", e.to_string()))?;
+    let updated = yazi_theme(content)?;
+    files::write(&theme, &old, updated.as_bytes()).map_err(|e| pyrt::os_exc(&e, &theme))?;
+    println!("✓ Generated yazi flavor");
     Ok(())
+}
+
+fn yazi_theme(content: &str) -> R<String> {
+    use toml_edit::{DocumentMut, Item, Table, value};
+    let mut doc = content.parse::<DocumentMut>().map_err(|e| exc("ValueError", format!("yazi theme.toml: {e}")))?;
+    let flavor = doc.entry("flavor").or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut().ok_or_else(|| exc("ValueError", "expected a Yazi flavor table"))?;
+    // Only migrate our own legacy selector. Explicit per-mode choices belong to the user.
+    if let Some(previous) = flavor.get("use") {
+        if previous.as_str() != Some("ii-auto") { return Ok(content.into()); }
+        flavor.remove("use");
+    }
+    for mode in ["dark", "light"] {
+        if !flavor.contains_key(mode) { flavor.insert(mode, value("ii-auto")); }
+    }
+    Ok(doc.to_string())
+}
+
+#[test]
+fn yazi_migration_preserves_user_settings() {
+    let old = "[flavor]\nuse = 'ii-auto'\n# [note] user choice\ndark = 'custom'\n[mgr]\nborder_symbol = '['\n";
+    let new = yazi_theme(old).ok().unwrap();
+    assert!(new.contains("# [note] user choice"));
+    let parsed = new.parse::<toml::Value>().unwrap();
+    assert_eq!(parsed["flavor"]["dark"].as_str(), Some("custom"));
+    assert_eq!(parsed["flavor"]["light"].as_str(), Some("ii-auto"));
+    assert_eq!(parsed["mgr"]["border_symbol"].as_str(), Some("["));
+    assert_eq!(yazi_theme(&new).ok().as_ref(), Some(&new));
+    assert!(yazi_theme("[flavor").is_err());
+    assert!(yazi_theme("flavor = 42").is_err());
 }
 
 fn fuzzel(c: &Dict, out: &str) -> R<()> {
