@@ -660,14 +660,20 @@ fn tone_for_lc(hue: f64, chroma: f64, bg: u32, lc: f64) -> f64 {
     hi
 }
 
-fn solve_dark_terminal_reading(term: &mut Dict, fg_boost: f64) -> Result<(), Raise> {
+fn solve_dark_terminal_reading(term: &mut Dict, fg_boost: f64, shared_surface: bool) -> Result<(), Raise> {
     let bg = hct_of(term.get_or("term0", ""))?;
     let bg_tone = py_max(6.0, py_min(16.0, bg.tone));
-    let bg_argb = Hct::from_hct(bg.hue, py_min(bg.chroma, 8.0), bg_tone).argb;
-    term.set("term0", rgb_hex(bg_argb));
+    let bg_argb = if shared_surface {
+        hex_to_argb(term.get_or("term0", ""))?
+    } else {
+        let adjusted = Hct::from_hct(bg.hue, py_min(bg.chroma, 8.0), bg_tone).argb;
+        term.set("term0", rgb_hex(adjusted));
+        adjusted
+    };
     let ink_chroma = py_min(Hct::from_int(bg_argb).chroma, 6.0);
     let boost = py_max(-7.0, py_min(13.0, (fg_boost - 0.35) * 20.0));
     for (key, lc, floor) in [("term15", 70.0, 7.0), ("term7", 56.0, 4.5), ("term8", 42.0, 3.5)] {
+        if shared_surface && key == "term15" { continue; }
         let tone = tone_for_lc(bg.hue, ink_chroma, bg_argb, lc + boost * if key == "term15" { 1.0 } else { 0.5 });
         let ink = Hct::from_hct(bg.hue, ink_chroma, tone).argb;
         term.set(key, rgb_hex(ensure_contrast(ink, bg_argb, floor, true, None)));
@@ -1287,13 +1293,16 @@ fn flow(mut args: Args, image: Option<&ImageSeed>, handoff: Option<Json>, ctx: &
         }
     }
 
+    // Only an accepted surface handoff owns the terminal paper and ink.
+    // Accent-only, stale and forced-dark passes keep their independent ramp.
+    let shared_surface = !applied_generation.is_empty() && seed_flag(&args.surface_seed).is_some();
     let mut term = Dict::default();
     if let Some(termscheme) = &args.termscheme {
-        terminal(&args, termscheme, &material, &mut term, darkmode)?;
+        terminal(&args, termscheme, &material, &mut term, darkmode, shared_surface)?;
     }
     if term.0.is_empty() && !material.0.is_empty() {
         for (k, role, default) in [
-            ("term0", "surfaceVariant", "#282828"),
+            ("term0", if shared_surface { "surface" } else { "surfaceVariant" }, "#282828"),
             ("term1", "error", "#CC241D"),
             ("term2", "secondary", "#98971A"),
             ("term3", "tertiary", "#D79921"),
@@ -1550,7 +1559,7 @@ fn apply_washi_roles(roles_path: &str, material: &mut Dict, darkmode: bool) -> R
     Ok(())
 }
 
-fn terminal(args: &Args, termscheme: &str, material: &Dict, term: &mut Dict, darkmode: bool) -> Result<(), Raise> {
+fn terminal(args: &Args, termscheme: &str, material: &Dict, term: &mut Dict, darkmode: bool, shared_surface: bool) -> Result<(), Raise> {
     let text = match read_text(termscheme) {
         Ok(Ok(t)) => t,
         Ok(Err(())) => return Err(raise("UnicodeDecodeError", "'utf-8' codec can't decode")),
@@ -1595,7 +1604,7 @@ fn terminal(args: &Args, termscheme: &str, material: &Dict, term: &mut Dict, dar
     let sign = if darkmode { 1.0 } else { -1.0 };
     for (colour, val) in &source {
         if colour == "term0" {
-            term.set(colour, surface(args.term_bg_brightness)?);
+            term.set(colour, if shared_surface { material.get_or("surface", "#282828").to_string() } else { surface(args.term_bg_brightness)? });
             continue;
         }
         if colour == "term15" {
@@ -1662,7 +1671,7 @@ fn terminal(args: &Args, termscheme: &str, material: &Dict, term: &mut Dict, dar
         }
     }
     if darkmode && term.has("term0") && term.has("term15") {
-        solve_dark_terminal_reading(term, args.term_fg_boost)?;
+        solve_dark_terminal_reading(term, args.term_fg_boost, shared_surface)?;
     }
     Ok(())
 }
