@@ -32,9 +32,18 @@ pub enum Body<'a> {
 
 /// urllib.parse.quote: everything but letters, digits, `_.-~` and `safe` percent-encoded as UTF-8.
 pub fn quote(s: &str, safe: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"_.-~".contains(&b) || safe.as_bytes().contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"_.-~".contains(&b) || safe.as_bytes().contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    out
 }
 
 fn quoted(s: &str) -> String {
@@ -103,4 +112,10 @@ pub fn get(url: &str, headers: &[(&str, &str)], timeout: f64) -> Result<Response
 pub fn download(url: &str, headers: &[(&str, &str)], dest: &Path, timeout: f64) -> Result<(), String> {
     let dest = dest.to_str().ok_or("the download path is not UTF-8")?;
     curl(url, headers, &Body::None, timeout, &["-f", "-o", dest]).map(|_| ())
+}
+
+#[test]
+fn quote_utf8_query_and_path() {
+    assert_eq!(quote("Mañana / 東京%&+", "/"), "Ma%C3%B1ana%20/%20%E6%9D%B1%E4%BA%AC%25%26%2B");
+    assert_eq!(quote("a/9_.-~", ""), "a%2F9_.-~");
 }

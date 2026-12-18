@@ -14,11 +14,18 @@ const TIMEOUT: f64 = 12.0;
 const REQUEST_DELAY: Duration = Duration::from_millis(250);
 const USER_AGENT: &str = concat!("inir-accel/", env!("CARGO_PKG_VERSION"), " (https://github.com/snowarch/inir)");
 
+fn retry_delay(header: Option<&str>) -> Option<Duration> {
+    let seconds = header.unwrap_or("1").trim().parse::<f64>().ok()?;
+    (0.0..=TIMEOUT).contains(&seconds).then(|| Duration::from_secs_f64(seconds))
+}
+
 fn get_json(url: &str) -> Result<Value, String> {
     let headers = [("User-Agent", USER_AGENT)];
     let mut response = net::get(url, &headers, TIMEOUT)?;
     if response.status == 429 {
-        sleep(Duration::from_secs_f64(response.header("retry-after").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(1.0).max(0.0)));
+        // A longer cooldown outlives this lookup. Do not start more searches against the same limit.
+        let wait = retry_delay(response.header("retry-after")).ok_or("HTTP Error 429")?;
+        sleep(wait);
         response = net::get(url, &headers, TIMEOUT)?;
     }
     if response.status >= 400 {
@@ -29,15 +36,15 @@ fn get_json(url: &str) -> Result<Value, String> {
 
 fn parse_lrc(lrc: &str) -> Vec<Value> {
     static STAMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[(\d{1,3}):(\d{2}(?:[.:]\d{1,3})?)\]").unwrap());
-    let mut out: Vec<(f64, String)> = Vec::new();
+    let mut out: Vec<(f64, &str)> = Vec::new();
     for raw in pyrt::splitlines(lrc) {
         let stamps: Vec<regex::Captures> = STAMP.captures_iter(raw).collect();
         let Some(last) = stamps.last() else { continue };
-        let text = raw[last.get(0).unwrap().end()..].trim().to_string();
+        let text = raw[last.get(0).unwrap().end()..].trim();
         for stamp in &stamps {
             let minutes: f64 = stamp[1].parse().unwrap_or(0.0);
             let seconds: f64 = stamp[2].replace(':', ".").parse().unwrap_or(0.0);
-            out.push((((minutes * 60.0 + seconds) * 1000.0).round() / 1000.0, text.clone()));
+            out.push((((minutes * 60.0 + seconds) * 1000.0).round() / 1000.0, text));
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -85,6 +92,7 @@ fn find_lyrics(title: &str, artist: &str, album: &str, duration: Option<f64>) ->
                 had_response = true;
                 p
             }
+            Err(e) if e == "HTTP Error 429" => return Err(e),
             Err(e) => {
                 last_error = Some(e);
                 continue;
@@ -128,4 +136,16 @@ pub fn run_cli(args: &[String]) -> i32 {
         Ok(lines) => emit(json!({"status": "ok", "lines": lines})),
     }
     0
+}
+
+#[test]
+fn bounded_retry_and_ordered_lines() {
+    assert_eq!(retry_delay(None), Some(Duration::from_secs(1)));
+    assert_eq!(retry_delay(Some(" 0.5 ")), Some(Duration::from_millis(500)));
+    for header in ["inf", "NaN", "-1", "60", "invalid"] {
+        assert_eq!(retry_delay(Some(header)), None);
+    }
+    assert_eq!(parse_lrc("[00:09.3][00:01]mañana\n[00:04:12]東京"), vec![
+        json!({"t":1.0, "text":"mañana"}), json!({"t":4.12, "text":"東京"}), json!({"t":9.3, "text":"mañana"})
+    ]);
 }
