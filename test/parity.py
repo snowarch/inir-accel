@@ -31,6 +31,8 @@ HOME = Path.home()
 SHELL = Path(os.environ.get("INIR_SHELL", HOME / ".config/quickshell/inir"))
 VENV = Path(os.environ.get("INIR_VENV", HOME / ".local/state/quickshell/.venv"))
 REAL_PY = VENV / "bin/python3.real"
+if not REAL_PY.exists() and "INIR_VENV" not in os.environ:
+    REAL_PY = Path(sys.executable)
 # the shell's matugen config: defaults/ since 11-02, dots/.config/ before
 MATUGEN = next((p for p in (SHELL / "defaults/matugen", SHELL / "dots/.config/matugen") if p.is_dir()), SHELL / "defaults/matugen")
 # cargo knows where its builds go (a .cargo/config.toml may move them off the repo)
@@ -220,7 +222,17 @@ def build_go_washi(work: Path) -> Path:
     cache = TARGET / "parity-gocache"
     cache.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, GOCACHE=str(cache), GOFLAGS="-mod=mod", GOTOOLCHAIN="local")
-    subprocess.run(["go", "build", "-trimpath", "-o", str(exe), "./scripts/colors/washi"], cwd=go_sources(work), env=env, check=True)
+    src = go_sources(work)
+    # Match the two intentional V36 defaults (0b1fb23) in the temporary
+    # V32 reference only. Still compare every generated shell value.
+    if src == work / "go-src":
+        for name, old in (("main.go", 'Material: "black"'), ("washi.go", 'material = "black"')):
+            path = src / "scripts/colors/washi" / name
+            text = path.read_text()
+            if text.count(old) != 1:
+                raise ValueError(f"Unexpected Washi reference in {name}")
+            path.write_text(text.replace(old, old.replace("black", "wallpaper")))
+    subprocess.run(["go", "build", "-trimpath", "-o", str(exe), "./scripts/colors/washi"], cwd=src, env=env, check=True)
     return exe
 
 
@@ -269,7 +281,12 @@ def compare_washi(orig: Run, port: Run) -> list:
                     problems.append(f"  {name}: Black app paper lost its night floor")
             elif apps["background"] != palette["surface"] or apps["surface"] != palette["surface"]:
                 problems.append(f"  {name}: application paper differs from shell paper")
-            for key in ("primaryContainer", "onPrimaryContainer", "success", "shadow", "scrim"):
+            # V36 draws these roles directly from the shell scheme checked below.
+            for key, source in (("primaryContainer", "accentContainer"),
+                                ("onPrimaryContainer", "onAccentContainer"), ("success", "success")):
+                if apps[key] != palette[source]:
+                    problems.append(f"  {name}: {key} differs from shell {source}")
+            for key in ("shadow", "scrim"):
                 if apps[key] != old[key]:
                     problems.append(f"  {name}: unaffected app role {key} changed")
             planes = [apps[k] for k in ("background", "surfaceContainerLow", "surfaceContainer",
@@ -1146,6 +1163,10 @@ def main():
     every = ("washi", "material", "region", "findregions", "opencode", "vscode", "zed", "terminals", "claude", "system24", "cover", "niriconfig")
     suites = [a for a in args if a in every] or list(every)
     # The Go-only washi suite must run on current installs without a legacy Python venv.
+    if "region" in suites and REAL_PY.exists() and subprocess.run(
+            [str(REAL_PY), "-I", "-c", "import cv2, numpy, PIL"], stderr=subprocess.DEVNULL).returncode:
+        sys.exit("Region reference needs OpenCV, NumPy and Pillow. Run: "
+                 "uv run --no-project --with opencv-python-headless --with pillow python test/parity.py region --quick")
     needs = (ACCEL, SHELL) if suites == ["washi"] else (ACCEL, REAL_PY, SHELL)
     for need in needs:
         if not need.exists():
