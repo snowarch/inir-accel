@@ -1492,7 +1492,13 @@ fn apply_washi_generation(doc: &Json, args: &Args, material: &mut Dict, darkmode
         if !seed.is_empty() {
             if let Some(roles) = doc.get("roles") {
                 if field(roles, "primary").eq_ignore_ascii_case(accent) {
-                    for key in ["onPrimary", "primaryContainer", "onPrimaryContainer", "inversePrimary"] {
+                    // The other voices come from the same solve: left to the wallpaper's scheme, a chip wears
+                    // a hue the shell does not have when its colour is a song's or the person's own.
+                    for key in ["onPrimary", "primaryContainer", "onPrimaryContainer", "inversePrimary",
+                        "secondary", "onSecondary", "secondaryContainer", "onSecondaryContainer",
+                        "tertiary", "onTertiary", "tertiaryContainer", "onTertiaryContainer",
+                        "error", "onError", "errorContainer", "onErrorContainer",
+                        "success", "onSuccess", "successContainer", "onSuccessContainer"] {
                         let value = field(roles, key);
                         if is_hex6(value, false) { material.set(key, value.to_string()); }
                     }
