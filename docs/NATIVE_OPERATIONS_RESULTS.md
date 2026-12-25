@@ -28,7 +28,6 @@ includes `editors`, `zed` and `claude-code`; the native dispatcher can call thes
 | Twelve terminal formats | 60.36 | 3.59 |
 | GTK/Qt | 164.17 | 8.52 |
 | Umbriel | 18.99 | 1.42 |
-| Rin with isolated RPC stub | 40.45 | 22.32 |
 | Hyprland | 10.14 | 1.57 |
 | Chromium user Flatpak policies/preferences | 29.41 | 1.35 |
 | Cava, theme gradient | 64.93 | 5.43 |
@@ -128,7 +127,7 @@ the existing coordinator/role regressions.
   it is not part of the new shared wallpaper/playback cache work.
 - The original candidate was not activated during its build session. Local activation followed, without publication or
   pin changes. The candidate and raw logs remain in
-  `/run/media/snowf2/8682c2e6-e9d6-4886-925e-b3acbe35dd74/offload/inir-local-runtime/accel-native.3nr1xbq3/`.
+  the maintainer's local archive.
 
 ## Follow-up: native font reconciliation (9fb5af2)
 

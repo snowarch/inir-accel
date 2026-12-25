@@ -210,7 +210,7 @@ fn compositor() -> String {
         .to_lowercase();
     if let Some(name) = desktop
         .split(':')
-        .find(|d| matches!(*d, "niri" | "umbriel" | "hyprland" | "rin" | "jay"))
+        .find(|d| matches!(*d, "niri" | "umbriel" | "hyprland" | "jay"))
     {
         return name.to_owned();
     }
@@ -218,7 +218,6 @@ fn compositor() -> String {
         return String::new();
     }
     for (key, name) in [
-        ("RIN_SOCKET", "rin"),
         ("UMBRIEL_SOCKET", "umbriel"),
         ("NIRI_SOCKET", "niri"),
         ("HYPRLAND_INSTANCE_SIGNATURE", "hyprland"),
@@ -241,7 +240,6 @@ fn focused_output() -> String {
         }
         "umbriel" => compositor_json("umbriel", &["outputs", "--json"]),
         "hyprland" => compositor_json("hyprctl", &["monitors", "-j"]),
-        "rin" => compositor_json("rin", &["msg", "outputs"]).map(|v| v["ok"].clone()),
         "jay" => {
             let mut names = Vec::new();
             if let Some(v) = compositor_json("jay", &["--json", "randr", "show"]) {
@@ -522,13 +520,8 @@ fn max_resolution() -> (u64, u64) {
                 }
             }
         }
-        "umbriel" | "rin" => {
-            let v = if compositor() == "rin" {
-                compositor_json("rin", &["msg", "outputs"]).map(|v| v["ok"].clone())
-            } else {
-                compositor_json("umbriel", &["outputs", "--json"])
-            };
-            if let Some(v) = v {
+        "umbriel" => {
+            if let Some(v) = compositor_json("umbriel", &["outputs", "--json"]) {
                 for o in v.as_array().into_iter().flatten() {
                     modes.extend(
                         o["modes"]

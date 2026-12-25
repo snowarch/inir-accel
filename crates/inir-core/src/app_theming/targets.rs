@@ -13,7 +13,6 @@ pub(super) enum Target {
     Gtk,
     Cava,
     Umbriel,
-    Rin,
     Hyprland,
     Pear,
     Limusic,
@@ -27,13 +26,12 @@ pub(super) enum Target {
 }
 
 impl Target {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 15] = [
         Self::Chrome,
         Self::Spicetify,
         Self::Gtk,
         Self::Cava,
         Self::Umbriel,
-        Self::Rin,
         Self::Hyprland,
         Self::Pear,
         Self::Limusic,
@@ -57,7 +55,6 @@ impl Target {
             Self::Gtk => "gtk-kde",
             Self::Cava => "cava",
             Self::Umbriel => "umbriel",
-            Self::Rin => "rin",
             Self::Hyprland => "hyprland",
             Self::Pear => "pear-desktop",
             Self::Limusic => "limusic",
@@ -78,7 +75,6 @@ impl Target {
             Self::Gtk => "20-gtk-kde.sh",
             Self::Cava => "90-cava.sh",
             Self::Umbriel => "15-umbriel.sh",
-            Self::Rin => "16-rin.sh",
             Self::Hyprland => "17-hyprland.sh",
             Self::Pear => "80-pear-desktop.sh",
             Self::Limusic => "85-limusic.sh",
@@ -104,7 +100,6 @@ impl Target {
             Self::Cava => command_path("cava").is_some(),
             Self::Umbriel => super::compositor_targets::managed(&p.config.join("umbriel/config.toml"), "# iNiR — Umbriel configuration"),
             Self::Hyprland => super::compositor_targets::managed(&p.config.join("hypr/hyprland.lua"), "-- iNiR — Hyprland configuration"),
-            Self::Rin => env::var_os("RIN_SOCKET").is_some_and(|s| !s.is_empty()) && command_path("rin").is_some(),
             Self::Pear => {
                 p.config.join("YouTube Music").is_dir() || command_path("pear-desktop").is_some() || command_path("youtube-music").is_some()
             }
@@ -137,7 +132,6 @@ impl Target {
             Self::Gtk => super::gtk_target::run(p, cfg, &[]),
             Self::Cava => super::cava_target::run(p, cfg),
             Self::Umbriel => super::compositor_targets::umbriel(p, cfg, None),
-            Self::Rin => super::compositor_targets::rin(p),
             Self::Hyprland => super::compositor_targets::hyprland(p),
             Self::Pear => super::media_targets::pear(p, cfg),
             Self::Limusic => super::media_targets::limusic(p, cfg),

@@ -1,5 +1,5 @@
-use super::media_targets::{color, mode};
-use super::{Paths, command_path, config, files, lock_for, log};
+use super::media_targets::color;
+use super::{Paths, command_path, config, files, lock_for};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -130,66 +130,5 @@ pub(super) fn umbriel(p: &Paths, cfg: &Value, snapshot: Option<&str>) -> io::Res
         }
     }
     files::put(&p.generated.join("umbriel-colors.toml"), text.as_bytes())?;
-    Ok(())
-}
-
-pub(super) fn rin(p: &Paths) -> io::Result<()> {
-    if !env::var_os("RIN_SOCKET").is_some_and(|s| !s.is_empty()) || command_path("rin").is_none() {
-        return Ok(());
-    }
-    let meta = config(&p.generated.join("theme-meta.json"))?;
-    let Some(seed) = ["accent_seed", "seed_color"]
-        .iter()
-        .find_map(|k| meta[*k].as_str().filter(|s| !s.is_empty()))
-    else {
-        return Ok(());
-    };
-    let seed = color(&json!({"seed":seed}), &["seed"], "#000000")?.to_ascii_lowercase();
-    let style = meta["scheme"].as_str().unwrap_or("").trim_start_matches("scheme-");
-    let style = if [
-        "tonal-spot",
-        "vibrant",
-        "expressive",
-        "neutral",
-        "monochrome",
-        "fidelity",
-        "content",
-        "rainbow",
-        "fruit-salad",
-    ]
-    .contains(&style)
-    {
-        style
-    } else {
-        "tonal-spot"
-    };
-    let theme = if mode(p)? == "light" {
-        "material-you-light"
-    } else {
-        "material-you"
-    };
-    let _guard = lock_for(&p.generated.join(".rin-theme.lock"), Duration::from_secs(15))?;
-    let current = Command::new("rin").args(["msg", "settings", "read", "rin.appearance"]).output()?;
-    if !current.status.success() {
-        return Ok(());
-    }
-    let Ok(current) = serde_json::from_slice::<Value>(&current.stdout) else {
-        return Ok(());
-    };
-    if !current.is_object() {
-        return Ok(());
-    }
-    for (key, value) in [("material-source", seed.as_str()), ("material-style", style), ("theme", theme)] {
-        if current[key] == value {
-            continue;
-        }
-        let status = Command::new("rin")
-            .args(["msg", "settings", "set", "rin.appearance", key, value])
-            .output()?;
-        if !status.status.success() {
-            return Err(io::Error::other(format!("Rin rejected {key}")));
-        }
-        log(p, &format!("Rin {key} = {value}"));
-    }
     Ok(())
 }

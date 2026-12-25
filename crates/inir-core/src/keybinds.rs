@@ -648,7 +648,7 @@ pub fn run_hyprland_cli(args: &[String]) -> i32 {
 mod tests {
     use super::generate_comment;
 
-    // The cheatsheet says Niri's binds in the words it uses on Rin and Umbriel, so one key translates all three.
+    // The cheatsheet says Niri's binds in the words it uses on Umbriel, so one key translates both.
     #[test]
     fn labels_match_the_shared_vocabulary() {
         let cases = [

@@ -257,9 +257,6 @@ fn fingerprint(p: &Paths) -> io::Result<String> {
     for browser in installed_browsers(p) {
         rows.push(format!("chromium:{browser}"));
     }
-    if env::var_os("RIN_SOCKET").is_some_and(|v| !v.is_empty()) {
-        rows.push("rin".into());
-    }
     targets::fingerprint(p, &mut rows)?;
     rows.sort();
     Ok(format!(

@@ -32,7 +32,6 @@ and plugin modules keep their adapter execution contract.
 | `sddm` | Existing ii-pixel generator with the same configuration snapshot; no installation or privilege change |
 | `cava` | Existing theme/vibrant/cover gradients, audio-source resolver and managed config blocks |
 | `umbriel` | Existing compositor colours and material/glass policy, including an explicit policy snapshot |
-| `rin` | Existing appearance settings RPC; only differing settings are sent |
 | `hyprland` | Existing managed Lua colour output; now included in the manifest dispatcher |
 
 `app-target-native --capability [TARGET]` prints `app-target-native-v1` for supported targets. Invoke a single target with
