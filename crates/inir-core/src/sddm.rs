@@ -131,6 +131,15 @@ fn read_waffle(config: &Json) -> Vec<(&'static str, Json)> {
     ]
 }
 
+/// What the ANSi login is written with; its colours are the ones the apps wear.
+fn read_ansi(config: &Json) -> Vec<(&'static str, Json)> {
+    let look = |key: &str, fallback: &str| {
+        let v = dig(config, &["ansi", "look", key]).map_or(String::new(), pyrt::str_of);
+        s(if !v.is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_alphanumeric() || " -_.".contains(c)) { &v } else { fallback })
+    };
+    vec![("ansiFont", look("font", "JetBrains Mono")), ("ansiFrame", look("frame", "round")), ("ansiDigits", look("digits", "block")), ("ansiCase", look("letterCase", "lower"))]
+}
+
 /// What the iRiS login styles read, resolved for SDDM's own Qt: the iRiS palette and type, and which of the lock's
 /// choices a login keeps (the picture, who you are, the clock and date formats).
 fn read_iris(config: &Json, palette: Option<&[(&str, Json)]>, generated: &Path) -> Vec<(&'static str, Json)> {
@@ -505,7 +514,7 @@ fn studio_picture(assets: &Path, path: &str) -> bool {
 
 fn login_layout(config: &Json, look: &str) -> (String, Option<String>) {
     let empty = (String::new(), None);
-    if !matches!(look, "classic" | "iris" | "waffle" | "nihil") {
+    if !matches!(look, "classic" | "iris" | "waffle" | "nihil" | "ansi") {
         return empty;
     }
     let style = dig(config, &["lock", "loginStyle"]).map_or("lens".to_string(), pyrt::str_of);
@@ -557,6 +566,7 @@ fn sync(theme: &Path, home: &Path, generated: &Path, config: &Json, shell: &Path
     let custom = matches!(iris.iter().find(|(k, _)| *k == "irisSceneSource"), Some((_, Json::Str(v))) if v == "custom");
     values.extend(iris);
     values.extend(read_waffle(&config));
+    values.extend(read_ansi(config));
     let (layout, chosen) = login_layout(config, &appearance);
     let studio_picture = if chosen.is_some_and(|path| studio_picture(&assets, &path)) {
         "assets/studio-picture.png"
@@ -676,6 +686,13 @@ mod tests {
         // A value that could open a line in theme.conf is never written.
         assert_eq!(read_appearance(&config(r#"{"panelFamily":"ii","lock":{"loginScreen":"x\nbackground=/etc"}}"#), &shell), "classic");
         let _ = fs::remove_dir_all(&shell);
+    }
+
+    #[test]
+    fn ansi_values_cannot_open_a_line() {
+        let config = py::json_loads(r#"{"ansi":{"look":{"font":"Iosevka Term","frame":"double\nbackground=/etc","letterCase":""}}}"#).unwrap();
+        let values: Vec<String> = read_ansi(&config).iter().map(|(_, v)| pyrt::str_of(v)).collect();
+        assert_eq!(values, ["Iosevka Term", "round", "block", "lower"]);
     }
 
     #[test]
