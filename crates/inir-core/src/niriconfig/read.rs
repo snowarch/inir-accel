@@ -53,6 +53,7 @@ pub(super) fn get_input() -> R<i32> {
                 ("workspace_auto_back_and_forth", B(false)),
                 ("mod_key", s("Super")),
                 ("mod_key_nested", s("Alt")),
+                ("super_tap", B(super::binds::super_tap()?)),
             ]),
         ),
     ]);
@@ -130,7 +131,7 @@ pub(super) fn get_input() -> R<i32> {
             let mode = c.get(1).map(|m| m.as_str()).filter(|m| !m.is_empty()).unwrap_or("separate");
             put(&mut r, &["general", "warp_mouse_to_focus_mode"], s(mode));
         }
-        if let Some(c) = rx(r#"(?m)^\s*focus-follows-mouse(?:\s+max-scroll-amount="([0-9]+)%")?\s*$"#).captures(input) {
+        if let Some(c) = rx(r#"(?m)^\s*focus-follows-mouse(?:\s+(?:max-scroll-amount="([0-9]+)%"|outputs-only=\w+))*\s*$"#).captures(input) {
             put(&mut r, &["general", "focus_follows_mouse"], B(true));
             if let Some(m) = c.get(1).filter(|m| !m.as_str().is_empty()) {
                 put(&mut r, &["general", "focus_follows_mouse_max_scroll"], I(int_of(m.as_str())?));

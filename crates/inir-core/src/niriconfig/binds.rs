@@ -1,10 +1,10 @@
 //! Keybinds in `config.d/70-binds.kdl` (read with a description and category each, set and commented out in
-//! place) and who owns Alt+Tab: iNiR's switcher is a managed binds block at the end of the config.
+//! place) and who owns Alt+Tab: iNiR's switcher and Super alone are managed binds in the person's extra file.
 
-use super::set::write_managed;
+use super::set::{managed_block, write_managed};
 use super::tables::{
-    ALT_TAB_OVERRIDE_END, ALT_TAB_OVERRIDE_START, KB_ACTION_MAP, KB_BROWSERS as BROWSERS, KB_CONFIG_ONLY_ACTIONS, KB_FILE_MANAGERS as FILE_MANAGERS, KB_IPC_MAP,
-    KB_TERMINALS as TERMINALS,
+    ALT_TAB_BINDS, ALT_TAB_OVERRIDE_END, ALT_TAB_OVERRIDE_START,  KB_ACTION_MAP, KB_BROWSERS as BROWSERS, KB_CONFIG_ONLY_ACTIONS, KB_FILE_MANAGERS as FILE_MANAGERS, KB_IPC_MAP,
+    KB_TERMINALS as TERMINALS, SUPER_TAP_BINDS, SUPER_TAP_END, SUPER_TAP_START,
 };
 use super::*;
 
@@ -225,8 +225,6 @@ pub(super) fn get_binds() -> R<i32> {
     let commented_bind = rx(r"^[A-Za-z0-9_][A-Za-z0-9+_]*\s*(?:[^{]*?)\{");
     let bind = rx(r"^([A-Za-z0-9_][A-Za-z0-9+_]*)\s*(.*?)(\{.*)$");
     let title = rx(r#"\s*hotkey-overlay-title="[^"]*""#);
-    let single = rx(r"\{[^}]*\}");
-    let body = rx(r"\{\s*(.*?)\s*\}");
     let mut all: Vec<(String, Json)> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -252,30 +250,14 @@ pub(super) fn get_binds() -> R<i32> {
         let options = strip(&title.replace_all(strip(&c[2]), "")).to_string();
         let rest = c[3].to_string();
         let line_number = base_line + i;
-        let (mut action_raw, mut action) = (String::new(), String::new());
-        if single.is_match(&rest) {
-            if let Some(m) = body.captures(&rest) {
-                action_raw = strip(&m[1]).to_string();
-                action = action_raw.trim_end_matches(';').to_string();
-            }
-        } else if rest.contains('{') {
-            let mut parts = Vec::new();
-            i += 1;
-            while i < lines.len() {
-                let inner = strip(lines[i]);
-                if inner == "}" {
-                    break;
-                }
-                if !inner.is_empty() && !inner.starts_with("//") {
-                    parts.push(inner);
-                }
-                i += 1;
-            }
-            action_raw = parts.join(" ");
-            action = parts.iter().map(|p| p.trim_end_matches(';')).collect::<Vec<_>>().join(" ");
-        }
-        let description = generate_comment(&action);
-        let category = categorize(&description, &action);
+        let plain: Vec<&str> = if commented { lines.iter().map(|l| strip(l).trim_start_matches('/')).collect() } else { Vec::new() };
+        let (parts, last) = crate::keybinds::bind_body(if commented { &plain } else { &lines }, i, &rest);
+        i = last;
+        let action_raw = parts.join(" ");
+        let action = action_raw.trim_end_matches(';').to_string();
+        let does = crate::keybinds::bind_action(&action_raw);
+        let description = generate_comment(&does);
+        let category = categorize(&description, &does);
         all.push((
             category.to_string(),
             obj(vec![
@@ -394,7 +376,7 @@ pub(super) fn remove_bind(args: &[&str]) -> R<i32> {
 // ---------------------------------------------------------------- alt-tab
 
 fn alt_tab_block() -> String {
-    format!(r"(?s)\n?{}.*?{}\n?", esc(ALT_TAB_OVERRIDE_START), esc(ALT_TAB_OVERRIDE_END))
+    managed_block(ALT_TAB_OVERRIDE_START, ALT_TAB_OVERRIDE_END)
 }
 
 /// An Alt+Tab in normal binds outside the managed block: (file, line).
@@ -441,21 +423,60 @@ pub(super) fn get_alt_tab() -> R<i32> {
 
 pub(super) fn set_alt_tab(args: &[&str]) -> R<i32> {
     let [mode @ ("inir" | "niri")] = args[..] else { return Ok(error("Usage: set-alt-tab inir|niri")) };
+    set_managed_binds(Some(mode == "inir"), None)
+}
+
+/// Super alone is iNiR's launcher key.
+pub(super) fn super_tap() -> R<bool> {
+    Ok(read_or_empty(&section_file("config.d/90-user-extra.kdl"))?.contains(SUPER_TAP_START))
+}
+
+/// Super pressed and let go alone opens the launcher. A release bind: niri 26.12, and an older one refuses the file.
+pub(super) fn set_super_tap(on: bool) -> R<i32> {
+    set_managed_binds(None, Some(on))
+}
+
+fn set_managed_binds(alt_tab: Option<bool>, super_tap: Option<bool>) -> R<i32> {
     let target = section_file("config.d/90-user-extra.kdl");
     let content = read_or_empty(&target)?;
-    let mut next = rstrip(&sub(&alt_tab_block(), "\n", &content, 0)?).to_string();
-    if mode == "inir" {
-        let block = format!(
-            "{ALT_TAB_OVERRIDE_START}\n// Alt+Tab opens iNiR's window switcher (Settings). Delete this block for Niri's.\nbinds {{\n    Alt+Tab {{ spawn \"inir\" \"altSwitcher\" \"next\"; }}\n    Alt+Shift+Tab {{ spawn \"inir\" \"altSwitcher\" \"previous\"; }}\n}}\n{ALT_TAB_OVERRIDE_END}"
-        );
-        next = if next.is_empty() { format!("{block}\n") } else { format!("{next}\n\n{block}\n") };
-    } else if !next.is_empty() {
-        next.push('\n');
-    }
+    let next = managed_binds(&content, alt_tab, super_tap)?;
     if next != content {
         if let Some(parent) = target.parent() {
             pyrt::makedirs(parent)?;
         }
     }
     write_managed(&target, &content, &next)
+}
+
+/// The person's extra file with iNiR's binds in it, each between its markers (None leaves one as it is). niri takes one
+/// `binds` per file, so they go inside the person's when there is one. Older files have the whole block between the
+/// markers.
+pub(super) fn managed_binds(content: &str, alt_tab: Option<bool>, super_tap: Option<bool>) -> R<String> {
+    let (mut next, mut ours) = (content.to_string(), String::new());
+    for (start, end, wanted, body) in [
+        (ALT_TAB_OVERRIDE_START, ALT_TAB_OVERRIDE_END, alt_tab, ALT_TAB_BINDS),
+        (SUPER_TAP_START, SUPER_TAP_END, super_tap, SUPER_TAP_BINDS),
+    ] {
+        let had = next.contains(start);
+        if had {
+            next = sub(&managed_block(start, end), "\n", &next, 0)?;
+            next = sub(r"(?:^|\n)binds \{\s*\}\n?", "\n", &next, 0)?;
+        }
+        if wanted.unwrap_or(had) {
+            ours += &format!("    {start}\n{body}    {end}\n");
+        }
+    }
+    next = rstrip(&next).to_string();
+    if ours.is_empty() {
+        return Ok(if next.is_empty() { next } else { next + "\n" });
+    }
+    Ok(match find_block_bounds(&next, "binds", true) {
+        Some((_, _, close, _)) => {
+            let at = next[..close].trim_end_matches([' ', '\t']).len();
+            let line = if next[..at].ends_with('\n') { "" } else { "\n" };
+            splice(&next, at, at, &format!("{line}{ours}")) + "\n"
+        }
+        None if next.is_empty() => format!("binds {{\n{ours}}}\n"),
+        None => format!("{next}\n\nbinds {{\n{ours}}}\n"),
+    })
 }

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 pub fn run_cli(args: &[String]) -> i32 {
     let Some(cmd) = args.first() else {
         return error(
-            "No command. Use: outputs, apply-output, persist-output, persist-layout, get-input, get-hot-corners, get-layout, get-animations, get-window-rules, list-cursor-themes, sync-cursor, validate, detect-customizations, set, get-binds, set-bind, remove-bind, get-alt-tab, set-alt-tab",
+            "No command. Use: outputs, apply-output, persist-output, persist-layout, get-input, get-hot-corners, get-layout, get-animations, get-window-rules, list-cursor-themes, sync-cursor, validate, detect-customizations, set, get-binds, set-bind, remove-bind, get-alt-tab, set-alt-tab, sync-version-rules",
         );
     };
     let a: Vec<&str> = args[1..].iter().map(String::as_str).collect();
@@ -49,6 +49,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "remove-bind" => binds::remove_bind(&a),
         "get-alt-tab" => binds::get_alt_tab(),
         "set-alt-tab" => binds::set_alt_tab(&a),
+        "sync-version-rules" => set::sync_version_rules(&a),
         other => return error(format!("Unknown command: {other}")),
     };
     ran.unwrap_or_else(pyrt::die)
@@ -771,6 +772,23 @@ mod tests {
         assert!(on.contains("touchpad {\n        tap}"));
         assert_eq!(strip_kdl_line_comments("a \"//x\" // y\nb"), "a \"//x\" \nb");
         assert_eq!(set_in_block("\n    gaps 10\n", "gaps", "25").unwrap(), "\n    gaps 25\n");
+    }
+
+    #[test]
+    fn managed_binds_share_the_files_one_block() {
+        let made = |c: &str, alt, tap| binds::managed_binds(c, alt, tap).unwrap();
+        // The block earlier versions wrote, markers outside.
+        let old = "blur {\n}\n\n// >>> inir-alt-tab >>>\n// iNiR\nbinds {\n    Alt+Tab { spawn \"x\"; }\n}\n// <<< inir-alt-tab <<<\n";
+        let both = made(old, None, Some(true));
+        assert_eq!(both.matches("binds {").count(), 1);
+        assert!(both.contains("altSwitcher") && both.contains("release {"));
+        assert_eq!(made(&both, None, None), both);
+        assert_eq!(made(&both, Some(false), Some(false)), "blur {\n}\n");
+        let own = "binds {\n    Mod+P { spawn \"rofi\"; }\n}\n\nblur {\n}\n";
+        let with = made(own, None, Some(true));
+        assert_eq!(with.matches("binds {").count(), 1);
+        assert_eq!(made(&with, None, Some(false)), own);
+        assert_eq!(made("", None, Some(false)), "");
     }
 
     #[test]

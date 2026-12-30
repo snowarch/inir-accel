@@ -74,6 +74,13 @@ fn action_name(action: &str) -> Option<&'static str> {
         "screenshot" => "Screenshot",
         "screenshot-screen" => "Screenshot the screen",
         "screenshot-window" => "Screenshot the window",
+        "focus-panel-next" => "Focus the next panel",
+        "focus-panel-previous" => "Focus the previous panel",
+        "move-window-to-new-workspace-above" => "Move window to a new workspace above",
+        "move-window-to-new-workspace-below" => "Move window to a new workspace below",
+        "move-column-to-new-workspace-above" => "Move column to a new workspace above",
+        "move-column-to-new-workspace-below" => "Move column to a new workspace below",
+        "toggle-touchpad" => "Turn the touchpad on or off",
         _ => return None,
     })
 }
@@ -281,11 +288,59 @@ fn categorize(bind: &Bind) -> &'static str {
     "Other"
 }
 
+/// What a bind holds between its braces, line by line, and the line it ends on. Text in quotes counts no brace, and the
+/// `press {}` / `release {}` blocks of niri 26.12 come whole.
+pub(crate) fn bind_body(lines: &[&str], at: usize, open: &str) -> (Vec<String>, usize) {
+    let (mut parts, mut depth, mut quoted) = (Vec::new(), 0, false);
+    let (mut i, mut line) = (at, open);
+    loop {
+        let (mut kept, mut skip, mut chars) = (String::new(), false, line.chars().peekable());
+        while let Some(c) = chars.next() {
+            if skip {
+                skip = false;
+            } else if quoted {
+                skip = c == '\\';
+                quoted = c != '"';
+            } else if c == '/' && chars.peek() == Some(&'/') {
+                break;
+            } else if c == '"' {
+                quoted = true;
+            } else if c == '{' {
+                depth += 1;
+                if depth == 1 {
+                    continue;
+                }
+            } else if c == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            kept.push(c);
+        }
+        if !kept.trim().is_empty() {
+            parts.push(kept.trim().to_string());
+        }
+        i += 1;
+        if depth <= 0 || i >= lines.len() {
+            return (parts, i - 1);
+        }
+        line = lines[i];
+    }
+}
+
+/// The action a bind is for: its own, or the first one in its `press {}` / `release {}` blocks.
+pub(crate) fn bind_action(body: &str) -> String {
+    static EDGE: LazyLock<Regex> = LazyLock::new(|| pyrt::re(r"^(?:press|release)\s*(\{.*)$"));
+    match EDGE.captures(body) {
+        Some(m) => bind_body(&[], 0, &m[1]).0.join(" ").trim_end_matches(';').to_string(),
+        None => body.trim_end_matches(';').to_string(),
+    }
+}
+
 fn parse_block(block: &str) -> Vec<Bind> {
     static START: LazyLock<Regex> = LazyLock::new(|| pyrt::re(r"^([A-Za-z0-9+_]+)\s*(.*?)(\{.*)$"));
     static TITLE: LazyLock<Regex> = LazyLock::new(|| pyrt::re(r#"hotkey-overlay-title="([^"]+)""#));
-    static WHOLE: LazyLock<Regex> = LazyLock::new(|| pyrt::re(r"\{[^}]+\}"));
-    static ACTION: LazyLock<Regex> = LazyLock::new(|| pyrt::re(r"\{\s*([^}]+)\s*\}"));
     let lines: Vec<&str> = block.split('\n').collect();
     let mut binds = Vec::new();
     let mut i = 0;
@@ -296,35 +351,22 @@ fn parse_block(block: &str) -> Vec<Bind> {
             continue;
         };
         let title = TITLE.captures(m[2].trim()).map(|t| t[1].to_string());
-        let rest = &m[3];
-        let action = if WHOLE.is_match(rest) {
-            ACTION.captures(rest).map(|a| a[1].trim().trim_end_matches(';').to_string()).unwrap_or_default()
-        } else {
-            let mut parts = Vec::new();
-            i += 1;
-            while i < lines.len() {
-                let inner = lines[i].trim();
-                if inner == "}" {
-                    break;
-                }
-                if !inner.is_empty() && !inner.starts_with("//") {
-                    parts.push(inner.trim_end_matches(';'));
-                }
-                i += 1;
-            }
-            parts.join(" ")
-        };
+        let (parts, last) = bind_body(&lines, i, &m[3]);
+        i = last;
+        let action = bind_action(&parts.join(" "));
         let combo: Vec<&str> = m[1].split('+').collect();
         let (key, mods) = combo.split_last().unwrap();
         let mods = mods.iter().map(|p| if matches!(*p, "Mod" | "Super") { "Super".to_string() } else { p.to_string() }).collect();
-        let key = if key.starts_with("XF86Audio") {
-            key.replace("XF86Audio", "").replace("RaiseVolume", "Vol+").replace("LowerVolume", "Vol-")
-        } else if key.starts_with("XF86MonBrightness") {
-            key.replace("XF86MonBrightness", "Brightness").replace("Up", "+").replace("Down", "-")
-        } else if key.starts_with("XF86") {
-            key.replace("XF86", "")
+        // niri 26.12 takes these names without their XF86 too, and a modifier alone.
+        let bare = key.strip_prefix("XF86").unwrap_or(key);
+        let key = if let Some(name) = bare.strip_prefix("Audio") {
+            name.replace("RaiseVolume", "Vol+").replace("LowerVolume", "Vol-")
+        } else if let Some(name) = bare.strip_prefix("MonBrightness") {
+            format!("Brightness{}", name.replace("Up", "+").replace("Down", "-"))
+        } else if bare == "Mod" {
+            "Super".to_string()
         } else {
-            key.to_string()
+            bare.to_string()
         };
         let comment = title.unwrap_or_else(|| generate_comment(&action));
         binds.push(Bind { mods, key, action, comment });
@@ -646,7 +688,20 @@ pub fn run_hyprland_cli(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::generate_comment;
+    use super::{generate_comment, parse_block};
+
+    // niri 26.12: a bind can hold `press {}` and `release {}` blocks, on one line or several.
+    #[test]
+    fn press_and_release_blocks_read_as_their_action() {
+        let block = "\n    Super { release { spawn \"inir\" \"overview\" \"toggle\"; } }\n    Mod+Y {\n        press { close-window; }\n        release {\n            quit;\n        }\n    }\n    Mod+B { spawn-sh \"awk '{print}' }\"; } // }\n    AudioMute { toggle-overview; }\n";
+        let binds: Vec<(String, String, String)> = parse_block(block).into_iter().map(|b| (b.key, b.action, b.comment)).collect();
+        let is = |i: usize, key: &str, action: &str| assert_eq!((binds[i].0.as_str(), binds[i].1.as_str()), (key, action));
+        assert_eq!(binds.len(), 4);
+        is(0, "Super", r#"spawn "inir" "overview" "toggle""#);
+        is(1, "Y", "close-window");
+        is(2, "B", r#"spawn-sh "awk '{print}' }""#);
+        is(3, "Mute", "toggle-overview");
+    }
 
     // The cheatsheet says Niri's binds in the words it uses on Umbriel, so one key translates both.
     #[test]

@@ -2,7 +2,7 @@
 //! the cursor everywhere apps read it, the backdrop-only overview shadow, and the animation presets.
 
 use super::read::BLUR_FILE;
-use super::tables::{ANIMATION_TYPES, BACKDROP_SHADOW_OVERRIDE_END, BACKDROP_SHADOW_OVERRIDE_START, BLUR_STRENGTH};
+use super::tables::{ANIMATION_TYPES, BACKDROP_SHADOW_OVERRIDE_END, BACKDROP_SHADOW_OVERRIDE_START, BLUR_STRENGTH, SUPER_TAP_START, VERSION_RULES, VERSION_RULES_END, VERSION_RULES_START};
 use super::*;
 
 pub(super) fn set(args: &[&str]) -> R<i32> {
@@ -29,6 +29,9 @@ fn q(v: &str) -> String {
 }
 
 fn set_input(key: &str, value: &str) -> R<i32> {
+    if key == "super-tap" {
+        return super::binds::set_super_tap(value == "on");
+    }
     let file = section_file("config.d/10-input-and-cursor.kdl");
     if !file.exists() {
         return Ok(error("input config file not found"));
@@ -363,8 +366,8 @@ fn set_blur(key: &str, value: &str) -> R<i32> {
 
 // ---------------------------------------------------------------- overview shadow
 
-fn managed_block(start: &str, end: &str) -> String {
-    format!(r"(?s)\n?{}.*?{}\n?", esc(start), esc(end))
+pub(super) fn managed_block(start: &str, end: &str) -> String {
+    format!(r"(?s)\n?[ \t]*{}.*?{}\n?", esc(start), esc(end))
 }
 
 /// `next_content` written unless it is what the file already says.
@@ -387,6 +390,39 @@ pub(super) fn sync_backdrop_overview_shadow(args: &[&str]) -> R<i32> {
     } else if !next.is_empty() {
         next.push('\n');
     }
+    write_managed(&target, &content, &next)
+}
+
+// ---------------------------------------------------------------- what a niri version brings
+
+/// The rules iNiR wants from the niri that runs, at the top of the window rules so the person's own win. A config with
+/// a word niri does not know is refused whole: an older niri gets its config back without them, and without Super's
+/// release bind.
+pub(super) fn sync_version_rules(args: &[&str]) -> R<i32> {
+    let Some((major, minor)) = args.first().and_then(|v| v.split_once('.')).and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))) else {
+        return Ok(error("Usage: sync-version-rules <niri version, as 26.12>"));
+    };
+    let knows = (major, minor) >= (26, 12);
+    if !knows {
+        let extra = section_file("config.d/90-user-extra.kdl");
+        let content = read_or_empty(&extra)?;
+        let mut next = content.clone();
+        if content.contains(SUPER_TAP_START) {
+            next = super::binds::managed_binds(&content, None, Some(false))?;
+        }
+        // The lines of Settings' app rules that came with it.
+        next = sub(r"\n[ \t]*(?:on-xdg-activate|grab-mouse-when-focused)[ \t][^\n]*", "", &next, 0)?;
+        if next != content {
+            pyrt::write_text(&extra, &next)?;
+        }
+    }
+    let target = section_file("config.d/30-window-rules.kdl");
+    if !pyrt::exists(&target) {
+        return write_managed(&target, "", "");
+    }
+    let content = read_or_empty(&target)?;
+    let rest = sub(&managed_block(VERSION_RULES_START, VERSION_RULES_END), "\n", &content, 0)?;
+    let next = if knows { format!("{VERSION_RULES_START}\n{VERSION_RULES}{VERSION_RULES_END}\n\n{}", rest.trim_start_matches('\n')) } else { rest.trim_start_matches('\n').to_string() };
     write_managed(&target, &content, &next)
 }
 

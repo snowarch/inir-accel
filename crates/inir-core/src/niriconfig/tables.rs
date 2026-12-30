@@ -76,6 +76,13 @@ pub(super) const KB_ACTION_MAP: &[(&str, &str)] = &[
     ("screenshot", "Screenshot"),
     ("screenshot-screen", "Screenshot the screen"),
     ("screenshot-window", "Screenshot the window"),
+    ("focus-panel-next", "Focus the next panel"),
+    ("focus-panel-previous", "Focus the previous panel"),
+    ("move-window-to-new-workspace-above", "Move window to a new workspace above"),
+    ("move-window-to-new-workspace-below", "Move window to a new workspace below"),
+    ("move-column-to-new-workspace-above", "Move column to a new workspace above"),
+    ("move-column-to-new-workspace-below", "Move column to a new workspace below"),
+    ("toggle-touchpad", "Turn the touchpad on or off"),
 ];
 
 pub(super) const KB_IPC_MAP: &[(&str, &str, &str)] = &[
@@ -128,3 +135,39 @@ pub(super) const BACKDROP_SHADOW_OVERRIDE_START: &str = "// >>> inir-backdrop-on
 pub(super) const BACKDROP_SHADOW_OVERRIDE_END: &str = "// <<< inir-backdrop-only <<<";
 pub(super) const ALT_TAB_OVERRIDE_START: &str = "// >>> inir-alt-tab >>>";
 pub(super) const ALT_TAB_OVERRIDE_END: &str = "// <<< inir-alt-tab <<<";
+pub(super) const SUPER_TAP_START: &str = "// >>> inir-super-tap >>>";
+pub(super) const SUPER_TAP_END: &str = "// <<< inir-super-tap <<<";
+pub(super) const ALT_TAB_BINDS: &str = r#"    // Alt+Tab opens iNiR's window switcher (Settings). Delete these lines for Niri's.
+    Alt+Tab { spawn "inir" "altSwitcher" "next"; }
+    Alt+Shift+Tab { spawn "inir" "altSwitcher" "previous"; }
+"#;
+pub(super) const SUPER_TAP_BINDS: &str = r#"    // Super pressed alone opens the launcher (Settings).
+    Super {
+        release { spawn "inir" "overview" "toggle"; }
+    }
+"#;
+pub(super) const VERSION_RULES_START: &str = "// >>> inir-niri-26.12 >>>";
+pub(super) const VERSION_RULES_END: &str = "// <<< inir-niri-26.12 <<<";
+pub(super) const VERSION_RULES: &str = r#"// What niri 26.12 brings; under an older niri iNiR takes this block out. Your rules below win over these.
+
+// Typing in niri's overview searches in iNiR.
+layer-rule {
+    match namespace="^quickshell:overviewTyping$"
+
+    focus-on-type-in-overview true
+}
+
+// On a screen with variable refresh on demand, whatever fills the screen gets it.
+window-rule {
+    match app-id=""
+
+    variable-refresh-rate "fullscreen-only"
+}
+
+// Games that wait for the screen keep running out of view instead of hanging.
+window-rule {
+    match app-id="^(gamescope|steam_app_[0-9]+)$"
+
+    offscreen-fps 5
+}
+"#;
