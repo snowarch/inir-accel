@@ -28,7 +28,9 @@ fn put(table: &mut dyn TableLike, keys: &[&str], mut value: Value) -> Result<(),
         table.insert(key, Item::Value(value));
         return Ok(());
     }
-    if !table.contains_key(key) {
+    // Choosing a layout by name takes the place of a keymap written out as XKB text.
+    let written_out = *key == "keymap" && rest[0] == "rmlvo" && table.get(key).is_some_and(Item::is_str);
+    if written_out || !table.contains_key(key) {
         table.insert(key, Item::Value(Value::InlineTable(InlineTable::new())));
     }
     let child = table.get_mut(key).and_then(Item::as_table_like_mut).ok_or("Setting parent is not a table")?;
@@ -177,6 +179,14 @@ mod tests {
         assert_eq!(table["theme"]["container-borders"].as_str(), Some("full"));
         assert!(edit("theme = false\n", "theme.border-width", 2.into()).is_err());
         assert!(edit("[theme\n", "theme.border-width", 2.into()).is_err());
+    }
+
+    #[test]
+    fn a_layout_replaces_a_written_out_keymap() {
+        let next = edit("keymap = \"\"\"\nxkb_keymap {}\n\"\"\"\nauto-reload = true\n", "keymap.rmlvo.layout", "us,es".into()).unwrap();
+        assert_eq!(next, "keymap = { rmlvo = { layout = \"us,es\" } }\nauto-reload = true\n");
+        let next = edit(&next, "keymap.rmlvo.options", "grp:alt_shift_toggle".into()).unwrap();
+        assert!(next.contains("layout = \"us,es\"") && next.contains("options = \"grp:alt_shift_toggle\""));
     }
 
     #[test]
